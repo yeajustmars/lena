@@ -62,12 +62,29 @@ dirs = "5.0"
 
 regex = "1.10"
 
+# ==============================================================================
+# DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)
+# ==============================================================================
+[profile.dev]
+opt-level = 0                 # Fastest local compile
+debug = "line-tables-only"    # Faster linking than full DWARF, keeps backtraces
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 1                 # Lightly optimize crates.io deps for snappy dev runs
+
+[profile.dev.build-override]
+opt-level = 3                 # Max speed for build.rs scripts & proc-macros
+
+# ==============================================================================
+# RELEASE BUILDS (cargo build --release)
+# ==============================================================================
 [profile.release]
-lto = "fat"
-codegen-units = 1
-opt-level = 3
-panic = "abort"
-strip = true
+opt-level = 3                 # Maximum runtime speed
+lto = "fat"                   # Full cross-crate LTO + dead-code elimination
+codegen-units = 1             # Single codegen unit for maximum LLVM optimization
+panic = "abort"               # Removes unwinding tables (faster + smaller binary)
+strip = true                  # Strips symbols for minimal release binary size
 
 [profile.bench]
 inherits = "release"

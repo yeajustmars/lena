@@ -1,0 +1,6 @@
+# .cargo/config.toml
+
+[build]
+# Unlocks host SIMD (AVX2/AVX-512 on x86_64, NEON/LSE atomics on ARM64) for local dev & benchmarks.
+# Override with RUSTFLAGS="" in CI when building portable release binaries for distribution.
+rustflags = ["-C", "target-cpu=native"]
