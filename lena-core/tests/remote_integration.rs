@@ -176,7 +176,29 @@ async fn test_remote_connect_health_and_idempotent_schema_registration() {
         .expect("first connect_remote should succeed");
     assert!(db1.is_remote());
 
-    // Second connection must register UIR schema idempotently
+    // Ingest data before a second connection re-registers the UIR schema
+    db1.transact_facts(vec![
+        Fact {
+            e: 1,
+            ident: ":symbol/fqsn".into(),
+            v: Value::String("rust:idempotent::check".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 1,
+            ident: ":symbol/name".into(),
+            v: Value::String("check".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+    ])
+    .await
+    .expect("transact_facts before second connect_remote");
+
+    // Second connection must register UIR schema idempotently without orphaning existing data
     let db2 = LenaDb::connect_remote(server.remote_config(None))
         .await
         .expect("second connect_remote should be idempotent");
@@ -190,17 +212,30 @@ async fn test_remote_connect_health_and_idempotent_schema_registration() {
     assert_eq!(health_before.status, "ok");
     assert!(health_before.attribute_count >= specs.len());
 
-    let processed = raw_client
+    let newly_added = raw_client
         .register_schema(&specs)
         .await
         .expect("idempotent register_schema");
-    assert!(processed <= specs.len());
+    assert_eq!(newly_added, 0);
 
     let health_after = raw_client
         .health()
         .await
         .expect("GET /health after idempotent schema registration");
     assert_eq!(health_after.attribute_count, health_before.attribute_count);
+
+    // Data written prior to repeated schema registrations must remain queryable
+    let batches = db2
+        .query_batches(
+            "[:find ?fqsn ?name :where [1 :symbol/fqsn ?fqsn] [1 :symbol/name ?name]]",
+            QueryOptions::default(),
+        )
+        .await
+        .expect("query pre-existing data after schema re-registration");
+    assert_eq!(
+        collect_string_pair_cols(&batches),
+        vec![("rust:idempotent::check".to_string(), "check".to_string())]
+    );
 
     db1.shutdown().await.unwrap();
     db2.shutdown().await.unwrap();
