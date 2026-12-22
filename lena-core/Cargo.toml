@@ -1,3 +1,5 @@
+# mesodb-core/Cargo.toml
+
 [package]
 name = "lena-core"
 description.workspace = true
@@ -9,10 +11,23 @@ repository.workspace = true
 
 exclude = ["tests/fixtures/*", ".lena/*", "dist/*"]
 
+[features]
+default = []
+remote = [
+    "dep:arrow-flight",
+    "dep:tonic",
+    "dep:futures",
+    "dep:reqwest",
+]
+
 [dependencies]
+
+# -------- Internal --------
 lena-protocol = { path = "../lena-protocol", version = "0.1.0" }
 
+# -------- External/Universal --------
 anyhow.workspace = true
+arrow.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 mesodb-core.workspace = true
@@ -26,5 +41,20 @@ toml.workspace = true
 tracing.workspace = true
 which.workspace = true
 
+# -------- External/Remote Feature --------
+# Optional network stack — completely excluded unless `remote` is enabled
+arrow-flight = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+
+[[test]]
+name = "remote_integration"
+required-features = ["remote"]
+
 [dev-dependencies]
+axum = { version = "0.8.9", features = ["json", "macros"] }
+mesodb-server = "0.3.3"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio-stream = { version = "0.1.18", features = ["net"] }

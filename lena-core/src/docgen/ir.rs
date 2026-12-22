@@ -51,7 +51,7 @@ pub enum SymbolKind {
 
 impl SymbolKind {
     #[must_use]
-    pub fn from_str(kind: &str) -> Self {
+    pub fn from_kind_str(kind: &str) -> Self {
         match kind.to_lowercase().as_str() {
             "function" | "fn" => Self::Function,
             "method" => Self::Method,
@@ -82,6 +82,14 @@ impl SymbolKind {
             Self::Module => "badge-mod",
             Self::Unknown => "badge-unknown",
         }
+    }
+}
+
+impl std::str::FromStr for SymbolKind {
+    type Err = std::convert::Infallible;
+
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_kind_str(kind))
     }
 }
 
@@ -201,9 +209,12 @@ mod tests {
 
     #[test]
     fn test_symbol_kind_parsing() {
-        assert_eq!(SymbolKind::from_str("function"), SymbolKind::Function);
-        assert_eq!(SymbolKind::from_str("FN"), SymbolKind::Function);
-        assert_eq!(SymbolKind::from_str("unknown_type"), SymbolKind::Unknown);
+        assert_eq!(SymbolKind::from_kind_str("function"), SymbolKind::Function);
+        assert_eq!(SymbolKind::from_kind_str("FN"), SymbolKind::Function);
+        assert_eq!(
+            SymbolKind::from_kind_str("unknown_type"),
+            SymbolKind::Unknown
+        );
     }
 
     #[test]

@@ -1,9 +1,17 @@
-//! Call Graph Skeleton Generator
+// lena-core/src/skeleton.rs
 
-use crate::db::LenaDb;
-use std::collections::{HashSet, VecDeque};
+//! Call Graph Skeleton Generator (Batched `:in` Frontier BFS over Arrow `RecordBatch`es).
+
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+
+use mesodb_core::{
+    db::{QueryInput, QueryOptions},
+    types::Value,
+};
 use thiserror::Error;
+
+use crate::{arrow_decode::collect_string_pair_cols, db::LenaDb};
 
 #[derive(Error, Debug)]
 pub enum SkeletonError {
@@ -20,78 +28,118 @@ pub enum SkeletonFormat {
     Dot,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Edge {
     pub caller: String,
     pub callee: String,
 }
 
-/// Iteratively queries the database to build a bounded subgraph, preventing infinite loops on cycles.
+/// Builds a bounded call-graph skeleton using one batched Arrow query per depth level.
+///
+/// * `invert`: when `true`, traverses upstream (callers) instead of downstream (callees).
+/// * `include_external`: when `false` (default), excludes `:symbol/external true` symbols.
 pub async fn generate_skeleton(
     db: &Arc<LenaDb>,
     root_fqsn: &str,
     max_depth: usize,
     format: SkeletonFormat,
-    invert: bool, // NEW: if true, traverse upwards (callers)
+    invert: bool,
+    include_external: bool,
 ) -> Result<String, SkeletonError> {
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
     let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut frontier: Vec<String> = vec![root_fqsn.to_string()];
 
-    queue.push_back((root_fqsn.to_string(), 0));
+    let query = build_frontier_query(invert, include_external);
 
-    while let Some((current_fqsn, depth)) = queue.pop_front() {
-        if depth >= max_depth || visited.contains(&current_fqsn) {
-            continue;
+    for _depth in 0..max_depth {
+        frontier.retain(|f| visited.insert(f.clone()));
+        if frontier.is_empty() {
+            break;
         }
-        visited.insert(current_fqsn.clone());
 
-        // Select the traversal direction
-        let query = if invert {
-            // Find who calls the current symbol
-            format!(
-                "[:find ?caller_fqsn :where [?callee :symbol/fqsn \"{current_fqsn}\"] (calls_rule ?caller ?callee) [?caller :symbol/fqsn ?caller_fqsn]]"
-            )
-        } else {
-            // Find who the current symbol calls
-            format!(
-                "[:find ?callee_fqsn :where [?caller :symbol/fqsn \"{current_fqsn}\"] (calls_rule ?caller ?callee) [?callee :symbol/fqsn ?callee_fqsn]]"
-            )
+        let input_vals: Vec<Value> = frontier.iter().cloned().map(Value::String).collect();
+        let opts = QueryOptions {
+            inputs: vec![QueryInput::Collection(input_vals)],
+            rules: None,
+            ..Default::default()
         };
 
-        if let Ok(json_result) = db.query_with_rules(&query).await
-            && let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&json_result)
-        {
-            for row in rows {
-                let adjacent = if let Some(arr) = row.as_array() {
-                    arr.first().and_then(|v| v.as_str())
-                } else if let Some(obj) = row.as_object() {
-                    obj.values().next().and_then(|v| v.as_str())
-                } else {
-                    None
-                };
+        let batches = db
+            .query_batches(query, opts)
+            .await
+            .map_err(|e| SkeletonError::Database(e.to_string()))?;
 
-                if let Some(adjacent_str) = adjacent {
-                    if invert {
-                        // The discovered node is the Caller, current is Callee
-                        edges.push(Edge {
-                            caller: adjacent_str.to_string(),
-                            callee: current_fqsn.clone(),
-                        });
-                    } else {
-                        // Current is Caller, discovered node is Callee
-                        edges.push(Edge {
-                            caller: current_fqsn.clone(),
-                            callee: adjacent_str.to_string(),
-                        });
-                    }
-                    queue.push_back((adjacent_str.to_string(), depth + 1));
-                }
+        let mut next_frontier = Vec::new();
+        for (src_fqsn, dst_fqsn) in collect_string_pair_cols(&batches) {
+            if invert {
+                edge_set.insert(Edge {
+                    caller: dst_fqsn.clone(),
+                    callee: src_fqsn,
+                });
+            } else {
+                edge_set.insert(Edge {
+                    caller: src_fqsn,
+                    callee: dst_fqsn.clone(),
+                });
+            }
+            if !visited.contains(&dst_fqsn) {
+                next_frontier.push(dst_fqsn);
             }
         }
+
+        frontier = next_frontier;
     }
 
+    let edges: Vec<Edge> = edge_set.into_iter().collect();
     Ok(format_skeleton(root_fqsn, &edges, format, invert))
+}
+
+fn build_frontier_query(invert: bool, include_external: bool) -> &'static str {
+    match (invert, include_external) {
+        (false, false) => {
+            "[:find ?src_fqsn ?dst_fqsn
+              :in $ [?src_fqsn ...]
+              :where
+              [?src :symbol/fqsn ?src_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/caller ?src]
+              [?cs :call/callee ?dst]
+              [?dst :symbol/fqsn ?dst_fqsn]
+              (not [?dst :symbol/external true])]"
+        }
+        (false, true) => {
+            "[:find ?src_fqsn ?dst_fqsn
+              :in $ [?src_fqsn ...]
+              :where
+              [?src :symbol/fqsn ?src_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/caller ?src]
+              [?cs :call/callee ?dst]
+              [?dst :symbol/fqsn ?dst_fqsn]]"
+        }
+        (true, false) => {
+            "[:find ?src_fqsn ?dst_fqsn
+              :in $ [?src_fqsn ...]
+              :where
+              [?src :symbol/fqsn ?src_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/callee ?src]
+              [?cs :call/caller ?dst]
+              [?dst :symbol/fqsn ?dst_fqsn]
+              (not [?dst :symbol/external true])]"
+        }
+        (true, true) => {
+            "[:find ?src_fqsn ?dst_fqsn
+              :in $ [?src_fqsn ...]
+              :where
+              [?src :symbol/fqsn ?src_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/callee ?src]
+              [?cs :call/caller ?dst]
+              [?dst :symbol/fqsn ?dst_fqsn]]"
+        }
+    }
 }
 
 fn format_skeleton(root: &str, edges: &[Edge], format: SkeletonFormat, invert: bool) -> String {
@@ -103,12 +151,16 @@ fn format_skeleton(root: &str, edges: &[Edge], format: SkeletonFormat, invert: b
                 let callee_id = sanitize_node_id(&edge.callee);
                 out.push_str(&format!(
                     "    {caller_id}[\"{}\"] --> {callee_id}[\"{}\"]\n",
-                    edge.caller, edge.callee
+                    sanitize_mermaid_label(&edge.caller),
+                    sanitize_mermaid_label(&edge.callee),
                 ));
             }
             if edges.is_empty() {
                 let root_id = sanitize_node_id(root);
-                out.push_str(&format!("    {root_id}[\"{root}\"]\n"));
+                out.push_str(&format!(
+                    "    {root_id}[\"{}\"]\n",
+                    sanitize_mermaid_label(root)
+                ));
             }
             out.push_str("```");
             out
@@ -118,11 +170,12 @@ fn format_skeleton(root: &str, edges: &[Edge], format: SkeletonFormat, invert: b
             for edge in edges {
                 out.push_str(&format!(
                     "    \"{}\" -> \"{}\";\n",
-                    edge.caller, edge.callee
+                    sanitize_dot_label(&edge.caller),
+                    sanitize_dot_label(&edge.callee),
                 ));
             }
             if edges.is_empty() {
-                out.push_str(&format!("    \"{}\";\n", root));
+                out.push_str(&format!("    \"{}\";\n", sanitize_dot_label(root)));
             }
             out.push('}');
             out
@@ -161,7 +214,6 @@ fn build_indented(
     path_visited.insert(node.to_string());
 
     if invert {
-        // Walk UP the graph (who called this node)
         for edge in edges.iter().filter(|e| e.callee == node) {
             build_indented(
                 root,
@@ -174,7 +226,6 @@ fn build_indented(
             );
         }
     } else {
-        // Walk DOWN the graph (who this node calls)
         for edge in edges.iter().filter(|e| e.caller == node) {
             build_indented(
                 root,
@@ -203,13 +254,24 @@ fn sanitize_node_id(fqsn: &str) -> String {
     safe
 }
 
+fn sanitize_mermaid_label(s: &str) -> String {
+    s.replace('"', "#quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', " ")
+}
+
+fn sanitize_dot_label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
 
     #[test]
-    fn test_format_mermaid() {
+    fn test_format_mermaid_and_dot() {
         let edges = vec![
             Edge {
                 caller: "A".into(),
@@ -224,14 +286,7 @@ mod tests {
         assert!(mermaid.contains("graph TD"));
         assert!(mermaid.contains("id_A[\"A\"] --> id_B[\"B\"]"));
         assert!(mermaid.contains("id_A[\"A\"] --> id_C[\"C\"]"));
-    }
 
-    #[test]
-    fn test_format_dot() {
-        let edges = vec![Edge {
-            caller: "A".into(),
-            callee: "B".into(),
-        }];
         let dot = format_skeleton("A", &edges, SkeletonFormat::Dot, false);
         assert!(dot.contains("digraph G {"));
         assert!(dot.contains("\"A\" -> \"B\";"));
@@ -251,21 +306,12 @@ mod tests {
         ];
         let indented = format_skeleton("A", &edges, SkeletonFormat::Indented, false);
         assert!(indented.contains("└── \x1b[1mA\x1b[0m"));
-        assert!(indented.contains("  └── B"), "Callee B must not be bold");
-        assert!(
-            indented.contains("    └── \x1b[1mA\x1b[0m (recursive cycle)"),
-            "Cycle of A must be bold"
-        );
-    }
-
-    #[test]
-    fn test_format_indented_empty() {
-        let indented = format_skeleton("RootOnly", &[], SkeletonFormat::Indented, false);
-        assert_eq!(indented, "└── \x1b[1mRootOnly\x1b[0m");
+        assert!(indented.contains("  └── B"));
+        assert!(indented.contains("    └── \x1b[1mA\x1b[0m (recursive cycle)"));
     }
 
     #[tokio::test]
-    async fn test_generate_skeleton_depth_and_query() {
+    async fn test_generate_skeleton_depth_and_external_filtering() {
         let dir = tempdir().unwrap();
         let db = Arc::new(LenaDb::open(dir.path().join("skeleton.db")).unwrap());
 
@@ -273,32 +319,102 @@ mod tests {
             [[:db/add 10 :symbol/fqsn \"root\"]]\n\
             [[:db/add 11 :symbol/fqsn \"child1\"]]\n\
             [[:db/add 12 :symbol/fqsn \"child2\"]]\n\
+            [[:db/add 13 :symbol/fqsn \"std::println\"] [:db/add 13 :symbol/external true]]\n\
             [[:db/add 20 :entity/type :type/call-site] [:db/add 20 :call/caller 10] [:db/add 20 :call/callee 11]]\n\
             [[:db/add 21 :entity/type :type/call-site] [:db/add 21 :call/caller 11] [:db/add 21 :call/callee 12]]\n\
+            [[:db/add 22 :entity/type :type/call-site] [:db/add 22 :call/caller 10] [:db/add 22 :call/callee 13]]\n\
         ";
 
         crate::ingest::ingest_stream(&db, &edn[..], true, false, "test")
             .await
             .unwrap();
 
-        // Depth 1: Root is bold; child1 is normal text
-        let skel_d1 = generate_skeleton(&db, "root", 1, SkeletonFormat::Indented, false)
+        // Depth 1, external excluded (default)
+        let skel_d1 = generate_skeleton(&db, "root", 1, SkeletonFormat::Indented, false, false)
             .await
             .unwrap();
         assert!(skel_d1.contains("└── \x1b[1mroot\x1b[0m"));
         assert!(skel_d1.contains("  └── child1"));
-        assert!(
-            !skel_d1.contains("child2"),
-            "Depth 1 should not reveal child2"
-        );
+        assert!(!skel_d1.contains("child2"));
+        assert!(!skel_d1.contains("std::println"));
 
-        // Depth 2: Should traverse all the way to child2
-        let skel_d2 = generate_skeleton(&db, "root", 2, SkeletonFormat::Indented, false)
+        // Depth 2, external included
+        let skel_d2_ext = generate_skeleton(&db, "root", 2, SkeletonFormat::Indented, false, true)
             .await
             .unwrap();
-        assert!(
-            skel_d2.contains("    └── child2"),
-            "Depth 2 should reveal child2"
-        );
+        assert!(skel_d2_ext.contains("    └── child2"));
+        assert!(skel_d2_ext.contains("  └── std::println"));
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_label_escaping_and_empty_edges() {
+        let edges = vec![Edge {
+            caller: "rust:a::Foo<\"T\">\nbar".into(),
+            callee: "rust:b\\c::\"baz\"".into(),
+        }];
+
+        let mermaid = format_skeleton("root", &edges, SkeletonFormat::Mermaid, false);
+        assert!(mermaid.contains("rust:a::Foo&lt;#quot;T#quot;&gt; bar"));
+        assert!(mermaid.contains("rust:b\\c::#quot;baz#quot;"));
+
+        let dot = format_skeleton("root", &edges, SkeletonFormat::Dot, false);
+        assert!(dot.contains("\"rust:a::Foo<\\\"T\\\">\nbar\" -> \"rust:b\\\\c::\\\"baz\\\"\";"));
+
+        // Empty edges should still render the isolated root node cleanly
+        let empty_mermaid = format_skeleton("rust:only::root", &[], SkeletonFormat::Mermaid, false);
+        assert!(empty_mermaid.contains("id_rust_only__root[\"rust:only::root\"]"));
+
+        let empty_dot = format_skeleton("rust:only::\"root\"", &[], SkeletonFormat::Dot, false);
+        assert!(empty_dot.contains("\"rust:only::\\\"root\\\"\";"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_skeleton_inverted_depth_zero_and_cycles() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(LenaDb::open(dir.path().join("skeleton_inv.db")).unwrap());
+
+        let edn = b"\
+            [[:db/add 1 :symbol/fqsn \"target\"]]\n\
+            [[:db/add 2 :symbol/fqsn \"mid\"]]\n\
+            [[:db/add 3 :symbol/fqsn \"caller_top\"]]\n\
+            [[:db/add 4 :symbol/fqsn \"ext_caller\"] [:db/add 4 :symbol/external true]]\n\
+            [[:db/add 20 :entity/type :type/call-site] [:db/add 20 :call/caller 2] [:db/add 20 :call/callee 1]]\n\
+            [[:db/add 21 :entity/type :type/call-site] [:db/add 21 :call/caller 3] [:db/add 21 :call/callee 2]]\n\
+            [[:db/add 22 :entity/type :type/call-site] [:db/add 22 :call/caller 1] [:db/add 22 :call/callee 2]]\n\
+            [[:db/add 23 :entity/type :type/call-site] [:db/add 23 :call/caller 4] [:db/add 23 :call/callee 1]]\n\
+        ";
+
+        crate::ingest::ingest_stream(&db, &edn[..], true, false, "test")
+            .await
+            .unwrap();
+
+        // Depth 0 emits only the root
+        let d0 = generate_skeleton(&db, "target", 0, SkeletonFormat::Indented, true, false)
+            .await
+            .unwrap();
+        assert_eq!(d0, "└── \x1b[1mtarget\x1b[0m");
+
+        // Inverted (by-callee), depth 2, external excluded, cycle target <-> mid terminates cleanly
+        let inv_internal =
+            generate_skeleton(&db, "target", 2, SkeletonFormat::Indented, true, false)
+                .await
+                .unwrap();
+        assert!(inv_internal.contains("└── \x1b[1mtarget\x1b[0m"));
+        assert!(inv_internal.contains("  └── mid"));
+        assert!(inv_internal.contains("    └── caller_top"));
+        assert!(inv_internal.contains("    └── \x1b[1mtarget\x1b[0m (recursive cycle)"));
+        assert!(!inv_internal.contains("ext_caller"));
+
+        // Inverted, external included
+        let inv_with_ext =
+            generate_skeleton(&db, "target", 1, SkeletonFormat::Indented, true, true)
+                .await
+                .unwrap();
+        assert!(inv_with_ext.contains("  └── mid"));
+        assert!(inv_with_ext.contains("  └── ext_caller"));
+
+        db.shutdown().await.unwrap();
     }
 }

@@ -7,17 +7,16 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::{collections::HashMap, fs, path::Path};
 use toml::Value;
 
-/// Top-level hierarchical configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LenaConfig {
     /// General workspace settings
     pub general: GeneralConfig,
+    /// Database backend settings (local embedded path or remote MesoDB server)
+    pub database: DatabaseConfig,
     /// Settings controlling `lena prompt` LLM extraction
     pub prompt: PromptConfig,
     /// Settings controlling `lena doc` output
@@ -28,14 +27,33 @@ pub struct LenaConfig {
     pub report: ReportConfig,
 }
 
-impl Default for LenaConfig {
+/// Embedded or remote MesoDB connection configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    /// Local embedded database directory (used when remote URLs are not set)
+    pub path: String,
+    /// Remote MesoDB REST base URL (e.g. "http://127.0.0.1:8080")
+    pub http_url: Option<String>,
+    /// Remote MesoDB Arrow Flight gRPC URL (e.g. "http://127.0.0.1:50051")
+    pub flight_url: Option<String>,
+    /// Optional literal Bearer token (prefer `api_key_env` in committed configs)
+    pub api_key: Option<String>,
+    /// Environment variable holding the Bearer token (default: "MESODB_API_KEY")
+    pub api_key_env: Option<String>,
+    /// Optional per-query timeout in milliseconds for remote calls
+    pub query_timeout_ms: Option<u64>,
+}
+
+impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            general: GeneralConfig::default(),
-            prompt: PromptConfig::default(),
-            doc: DocConfig::default(),
-            adapters: AdaptersConfig::default(),
-            report: ReportConfig::default(),
+            path: ".lena/db".to_string(),
+            http_url: None,
+            flight_url: None,
+            api_key: None,
+            api_key_env: Some("MESODB_API_KEY".to_string()),
+            query_timeout_ms: None,
         }
     }
 }
@@ -99,6 +117,8 @@ pub struct PromptConfig {
     pub source_namespaces: Vec<String>,
     /// Hard token limit guardrail
     pub max_tokens: Option<usize>,
+    /// Include external library/stdlib stubs in prompt traversal and call sites
+    pub include_external: bool,
 }
 
 impl Default for PromptConfig {
@@ -111,6 +131,7 @@ impl Default for PromptConfig {
             source_patterns: Vec::new(),
             source_namespaces: Vec::new(),
             max_tokens: None,
+            include_external: false,
         }
     }
 }
@@ -142,8 +163,6 @@ impl Default for DocConfig {
         }
     }
 }
-
-// lena-core/src/config.rs (Replace AdaptersConfig and its Default implementation)
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdapterDefinition {
@@ -350,7 +369,7 @@ mod tests {
         rust = "custom-path"               # Override existing key
         "#;
 
-        let override_val: toml::Value = toml::from_str(override_toml).unwrap();
+        let override_val: Value = toml::from_str(override_toml).unwrap();
         merge_values(&mut base, override_val);
 
         let merged: LenaConfig = base.try_into().unwrap();

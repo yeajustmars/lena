@@ -21,6 +21,27 @@ use std::{
 use tokio::{process::Command, sync::Semaphore, task::JoinSet};
 use tracing::{debug, error, info, warn};
 
+pub struct IndexOptions {
+    pub target: PathBuf,
+    pub concurrency: usize,
+    pub explicit_adapters: Option<Vec<String>>,
+    pub run_all: bool,
+    pub dry_run: bool,
+    pub config: AdaptersConfig,
+    pub report_config: ReportConfig,
+}
+
+struct AdapterTask {
+    lang: String,
+    def: AdapterDefinition,
+    target: PathBuf,
+    db: Arc<LenaDb>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    pb: ProgressBar,
+    report: Arc<Mutex<IndexingReport>>,
+    dry_run: bool,
+}
+
 fn resolve_binary(command_name: &str) -> Option<PathBuf> {
     let exe_suffix = std::env::consts::EXE_SUFFIX;
     let adapter_filename = format!("{command_name}{exe_suffix}");
@@ -61,16 +82,18 @@ fn expand_tilde(path_str: &str) -> String {
     path_str.to_string()
 }
 
-async fn run_adapter(
-    lang: String,
-    def: AdapterDefinition,
-    target: PathBuf,
-    db: Arc<LenaDb>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    pb: ProgressBar,
-    report: Arc<Mutex<IndexingReport>>,
-    dry_run: bool,
-) -> Result<usize> {
+async fn run_adapter(task: AdapterTask) -> Result<usize> {
+    let AdapterTask {
+        lang,
+        def,
+        target,
+        db,
+        permit: _permit,
+        pb,
+        report,
+        dry_run,
+    } = task;
+
     let adapter_start = Instant::now();
     let Some(bin_path) = resolve_binary(&def.command) else {
         pb.finish_with_message(format!("❌ [{lang}] executable not found"));
@@ -187,16 +210,17 @@ async fn run_adapter(
     Ok(facts_ingested)
 }
 
-pub async fn run(
-    target: PathBuf,
-    concurrency: usize,
-    db: &Arc<LenaDb>,
-    explicit_adapters: Option<Vec<String>>,
-    run_all: bool,
-    dry_run: bool,
-    config: AdaptersConfig,
-    report_config: ReportConfig,
-) -> Result<()> {
+pub async fn run(db: &Arc<LenaDb>, opts: IndexOptions) -> Result<()> {
+    let IndexOptions {
+        target,
+        concurrency,
+        explicit_adapters,
+        run_all,
+        dry_run,
+        config,
+        report_config,
+    } = opts;
+
     let start_time = Instant::now();
     let mut targets_to_run = Vec::new();
     let index_report = Arc::new(Mutex::new(IndexingReport::new(&target)));
@@ -252,16 +276,16 @@ pub async fn run(
         pb.set_message(format!("[{lang}] starting..."));
         pb.enable_steady_tick(std::time::Duration::from_millis(120));
 
-        join_set.spawn(run_adapter(
+        join_set.spawn(run_adapter(AdapterTask {
             lang,
             def,
-            target_clone,
-            db_clone,
+            target: target_clone,
+            db: db_clone,
             permit,
             pb,
-            report_clone,
+            report: report_clone,
             dry_run,
-        ));
+        }));
     }
 
     let mut total_facts = 0;

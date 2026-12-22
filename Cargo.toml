@@ -19,30 +19,28 @@ edition = "2024"
 authors = ["yeajustmars"]
 
 [workspace.dependencies]
+
+# -------- Internal --------
 lena-protocol = { path = "lena-protocol", version = "0.1.11" }
 lena-core = { path = "lena-core", version = "0.1.11" }
-mesodb-core = "0.2.2"
 
-anyhow = "1.0.102"
-arrow = { version = "58.2.0", default-features = false }
-datafusion = { version = "53.1.0", default-features = false }
-parquet = { version = "58.2.0", default-features = false }
-
-tokio = { version = "1.52.2", default-features = false }
-serde = { version = "1.0.228", default-features = false, features = ["derive"] }
-serde_json = "1.0.149"
-chrono = { version = "0.4.44", default-features = false, features = ["clock", "serde"] }
-
-clap = { version = "4.6.1", default-features = false, features = ["std", "color", "help", "usage", "error-context", "derive"] }
-comfy-table = { version = "7.2.2", default-features = false }
-
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
-thiserror = "2.0.18"
+# -------- External/Universal --------
 ahash = "0.8.12"
+anyhow = "1.0.102"
+arrow = "58.2.0"
+chrono = { version = "0.4.44", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.6.1", default-features = false, features = ["std", "color", "help", "usage", "error-context", "derive"] }
+clap_complete = "4.5"
+comfy-table = { version = "7.2.2", default-features = false }
+criterion = { version = "0.5.1", features = ["async_tokio"] }
+dirs = "5.0"
+indicatif = "0.17"
+libloading = "0.8.0"
+mesodb-core = "0.3.3"
+mesodb-edn-macros = "0.3.3"
+minijinja = "2.0"
 ordered-float = "5.3.0"
-toml = "1.1.2"
-
+parquet = { version = "58.2.0", default-features = false }
 ra_ap_hir = "0.0.358"
 ra_ap_ide = "0.0.358"
 ra_ap_ide_db = "0.0.358"
@@ -50,17 +48,24 @@ ra_ap_paths = "0.0.358"
 ra_ap_project_model = "0.0.358"
 ra_ap_syntax = "0.0.358"
 ra_ap_vfs = "0.0.358"
-
-libloading = "0.8.0"
-tree-sitter = "0.27.0"
-
-criterion = { version = "0.5.1", features = ["async_tokio"] }
-tempfile = "3.27.0"
-
-which = "8.0.6"
-dirs = "5.0"
-
 regex = "1.10"
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+serde_json = "1.0.149"
+tempfile = "3.27.0"
+thiserror = "2.0.18"
+tokio = { version = "1.52.2", default-features = false }
+toml = "1.1.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
+tree-sitter = "0.27.0"
+which = "8.0.6"
+
+# -------- External/Remote Feature --------
+# Opt-in remote client stack (only compiled when `--features remote` is enabled)
+arrow-flight = "58.2.0"
+tonic = "0.14.6"
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # ==============================================================================
 # DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)

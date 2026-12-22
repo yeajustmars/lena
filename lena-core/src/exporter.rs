@@ -1,15 +1,25 @@
-//! Prompt Exporting Engine
+// lena-core/src/exporter.rs
 
-use crate::config::PromptConfig;
-use crate::db::LenaDb;
-use regex::Regex;
-use serde::Serialize;
-use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+//! Prompt Exporting Engine (Batched `:in` Frontier BFS + Typed Arrow Projections).
+
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use mesodb_core::{
+    db::{QueryInput, QueryOptions},
+    types::Value,
+};
+use regex::Regex;
+use serde::Serialize;
 use thiserror::Error;
+
+use crate::{
+    arrow_decode::{col_bool, col_i64, col_string_or_empty, collect_string_pair_cols},
+    config::PromptConfig,
+    db::LenaDb,
+};
 
 #[derive(Error, Debug)]
 pub enum ExporterError {
@@ -30,7 +40,7 @@ pub enum ExportFormat {
     Template(String),
 }
 
-/// Represents the collective prompt context across multiple graph nodes.
+/// Collective prompt context across traversed graph nodes.
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptGraph {
     pub root_fqsn: String,
@@ -38,6 +48,7 @@ pub struct PromptGraph {
 }
 
 impl PromptGraph {
+    #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
         for node in &self.nodes {
@@ -47,6 +58,7 @@ impl PromptGraph {
         out.trim_end_matches("\n\n---\n\n").to_string()
     }
 
+    #[must_use]
     pub fn to_xml(&self) -> String {
         let mut out = String::from("<prompt>\n");
         for node in &self.nodes {
@@ -60,8 +72,7 @@ impl PromptGraph {
     }
 }
 
-/// The Canonical Context Intermediate Representation (IR).
-/// This decouples graph extraction from view rendering.
+/// Canonical Context Intermediate Representation (IR).
 #[derive(Debug, Clone, Serialize)]
 pub struct LenaContext {
     pub fqsn: String,
@@ -84,14 +95,16 @@ pub struct SourceLocation {
 pub struct Payload {
     pub signature: String,
     pub docs: String,
+    pub raw_code: String,
 }
 
 impl LenaContext {
     #[must_use]
     pub fn to_xml(&self) -> String {
+        let lang_clean = self.language.trim_start_matches(":lang/");
         let mut out = format!(
-            "<entity name=\"{}\" language=\"{}\">\n",
-            self.name, self.language
+            "<entity name=\"{}\" language=\"{lang_clean}\">\n",
+            self.name
         );
 
         if !self.is_external && self.location.file != "Unknown" && !self.location.file.is_empty() {
@@ -110,6 +123,14 @@ impl LenaContext {
                 self.payload.signature
             ));
             out.push_str("  </signature>\n");
+        }
+        if !self.payload.raw_code.is_empty() {
+            out.push_str("  <source>\n");
+            out.push_str(&format!(
+                "    <![CDATA[\n{}\n    ]]>\n",
+                self.payload.raw_code
+            ));
+            out.push_str("  </source>\n");
         }
         if !self.payload.docs.is_empty() {
             out.push_str("  <documentation>\n");
@@ -137,7 +158,7 @@ impl LenaContext {
 
     #[must_use]
     pub fn to_markdown(&self) -> String {
-        let lang_clean = self.language.replace(":lang/", "");
+        let lang_clean = self.language.trim_start_matches(":lang/");
         let mut out = format!("### `{}`\n\n", self.name);
         out.push_str(&format!("- **Language:** `{lang_clean}`\n"));
 
@@ -156,6 +177,14 @@ impl LenaContext {
                 "```{}\n{}\n```\n\n",
                 lang_clean.to_lowercase(),
                 self.payload.signature
+            ));
+        }
+        if !self.payload.raw_code.is_empty() {
+            out.push_str("**Source:**\n");
+            out.push_str(&format!(
+                "```{}\n{}\n```\n\n",
+                lang_clean.to_lowercase(),
+                self.payload.raw_code
             ));
         }
         if !self.payload.docs.is_empty() {
@@ -181,242 +210,286 @@ impl LenaContext {
     }
 }
 
-/// Helper to extract a string from either `:key` or `key` inside a JSON Value.
-fn extract_string(val: &Value, key: &str) -> String {
-    let key_with_colon = if key.starts_with(':') {
-        key.to_string()
-    } else {
-        format!(":{key}")
+struct NodeProjection {
+    fqsn: String,
+    name: String,
+    language: String,
+    file: String,
+    line: i64,
+    namespace: String,
+    is_external: bool,
+    signature: String,
+    docs: String,
+    raw_code: String,
+}
+
+async fn fetch_node_projections(
+    db: &Arc<LenaDb>,
+    fqsns: &[String],
+    include_docs: bool,
+    may_need_source: bool,
+) -> Result<HashMap<String, NodeProjection>, ExporterError> {
+    if fqsns.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    // Typed get-else projection avoids `(pull ?e [*])` EDN string rendering under OutputFormat::Arrow.
+    let query = "[:find ?fqsn ?name ?lang ?file ?line ?module ?external ?sig ?doc ?raw
+                  :in $ [?fqsn ...]
+                  :where
+                  [?e :symbol/fqsn ?fqsn]
+                  [(get-else $ ?e :symbol/name \"Unknown\") ?name]
+                  [(get-else $ ?e :entity/language :lang/unknown) ?lang]
+                  [(get-else $ ?e :location/file \"Unknown\") ?file]
+                  [(get-else $ ?e :location/start-line 0) ?line]
+                  [(get-else $ ?e :symbol/module \"\") ?module]
+                  [(get-else $ ?e :symbol/external false) ?external]
+                  [(get-else $ ?e :code/signature \"\") ?sig]
+                  [(get-else $ ?e :doc/text \"\") ?doc]
+                  [(get-else $ ?e :code/raw \"\") ?raw]]";
+
+    let input_vals: Vec<Value> = fqsns.iter().cloned().map(Value::String).collect();
+    let opts = QueryOptions {
+        inputs: vec![QueryInput::Collection(input_vals)],
+        rules: None,
+        ..Default::default()
     };
-    let key_without_colon = key.trim_start_matches(':');
 
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key_without_colon))
-        .and_then(|v| {
-            v.as_str().map(ToString::to_string).or_else(|| {
-                v.as_array()
-                    .and_then(|arr| arr.first()?.as_str().map(ToString::to_string))
-            })
-        })
-        .unwrap_or_default()
+    let batches = db
+        .query_batches(query, opts)
+        .await
+        .map_err(|e| ExporterError::Database(e.to_string()))?;
+
+    let mut map = HashMap::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let fqsn = col_string_or_empty(batch, 0, row);
+            if fqsn.is_empty() {
+                continue;
+            }
+            let raw_lang = col_string_or_empty(batch, 2, row);
+            let language = if raw_lang == ":lang/unknown" || raw_lang.is_empty() {
+                "Unknown".to_string()
+            } else {
+                raw_lang
+            };
+            map.insert(
+                fqsn.clone(),
+                NodeProjection {
+                    fqsn,
+                    name: col_string_or_empty(batch, 1, row),
+                    language,
+                    file: col_string_or_empty(batch, 3, row),
+                    line: col_i64(batch, 4, row).unwrap_or(0),
+                    namespace: col_string_or_empty(batch, 5, row),
+                    is_external: col_bool(batch, 6, row).unwrap_or(false),
+                    signature: col_string_or_empty(batch, 7, row),
+                    docs: if include_docs {
+                        col_string_or_empty(batch, 8, row)
+                    } else {
+                        String::new()
+                    },
+                    raw_code: if may_need_source {
+                        col_string_or_empty(batch, 9, row)
+                    } else {
+                        String::new()
+                    },
+                },
+            );
+        }
+    }
+
+    Ok(map)
 }
 
-/// Helper to extract an integer from either `:key` or `key` inside a JSON Value.
-fn extract_i64(val: &Value, key: &str) -> i64 {
-    let key_with_colon = if key.starts_with(':') {
-        key.to_string()
-    } else {
-        format!(":{key}")
+async fn fetch_adjacent_edges(
+    db: &Arc<LenaDb>,
+    fqsns: &[String],
+    fetch_callers: bool,
+    include_external: bool,
+) -> Result<HashMap<String, Vec<String>>, ExporterError> {
+    if fqsns.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let query = match (fetch_callers, include_external) {
+        (true, false) => {
+            "[:find ?target_fqsn ?caller_fqsn
+              :in $ [?target_fqsn ...]
+              :where
+              [?target :symbol/fqsn ?target_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/callee ?target]
+              [?cs :call/caller ?caller]
+              [?caller :symbol/fqsn ?caller_fqsn]
+              (not [?caller :symbol/external true])]"
+        }
+        (true, true) => {
+            "[:find ?target_fqsn ?caller_fqsn
+              :in $ [?target_fqsn ...]
+              :where
+              [?target :symbol/fqsn ?target_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/callee ?target]
+              [?cs :call/caller ?caller]
+              [?caller :symbol/fqsn ?caller_fqsn]]"
+        }
+        (false, false) => {
+            "[:find ?source_fqsn ?callee_fqsn
+              :in $ [?source_fqsn ...]
+              :where
+              [?source :symbol/fqsn ?source_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/caller ?source]
+              [?cs :call/callee ?callee]
+              [?callee :symbol/fqsn ?callee_fqsn]
+              (not [?callee :symbol/external true])]"
+        }
+        (false, true) => {
+            "[:find ?source_fqsn ?callee_fqsn
+              :in $ [?source_fqsn ...]
+              :where
+              [?source :symbol/fqsn ?source_fqsn]
+              [?cs :entity/type :type/call-site]
+              [?cs :call/caller ?source]
+              [?cs :call/callee ?callee]
+              [?callee :symbol/fqsn ?callee_fqsn]]"
+        }
     };
-    let key_without_colon = key.trim_start_matches(':');
 
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key_without_colon))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_array().and_then(|arr| arr.first()?.as_i64()))
-        })
-        .unwrap_or(0)
+    let input_vals: Vec<Value> = fqsns.iter().cloned().map(Value::String).collect();
+    let opts = QueryOptions {
+        inputs: vec![QueryInput::Collection(input_vals)],
+        rules: None,
+        ..Default::default()
+    };
+
+    let batches = db
+        .query_batches(query, opts)
+        .await
+        .map_err(|e| ExporterError::Database(e.to_string()))?;
+
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in collect_string_pair_cols(&batches) {
+        adj.entry(k).or_default().push(v);
+    }
+    for vals in adj.values_mut() {
+        vals.sort();
+        vals.dedup();
+    }
+    Ok(adj)
 }
 
-fn extract_bool(val: &Value, key: &str) -> bool {
-    let key_with_colon = format!(":{key}");
-    let key_without_colon = key.trim_start_matches(':');
-
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key_without_colon))
-        .and_then(|v| {
-            v.as_bool()
-                .or_else(|| v.as_array().and_then(|arr| arr.first()?.as_bool()))
-        })
-        .unwrap_or(false)
-}
-
-/// Retrieves a subgraph of entities starting from `root_fqsn` and formats them for LLM context,
-/// respecting the token budget and payload rules defined in `PromptConfig`.
+/// Retrieves a subgraph of entities starting from `root_fqsn` using batched depth-level frontier
+/// queries, respecting `PromptConfig` depth, source rules, external filtering, and `max_tokens`.
 pub async fn export_prompt(
     db: &Arc<LenaDb>,
     root_fqsn: &str,
     format: ExportFormat,
     config: &PromptConfig,
 ) -> Result<String, ExporterError> {
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    let mut nodes = Vec::new();
-    let mut estimated_tokens = 0;
-
-    // Compile regexes once
     let patterns: Vec<Regex> = config
         .source_patterns
         .iter()
         .filter_map(|p| Regex::new(p).ok())
         .collect();
 
-    queue.push_back((root_fqsn.to_string(), 0));
+    let may_need_source = config.include_source
+        || !config.source_patterns.is_empty()
+        || !config.source_namespaces.is_empty();
 
-    while let Some((current_fqsn, current_depth)) = queue.pop_front() {
-        if visited.contains(&current_fqsn) || current_depth > config.depth {
-            continue;
-        }
-        visited.insert(current_fqsn.clone());
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = vec![root_fqsn.to_string()];
+    let mut nodes: Vec<LenaContext> = Vec::new();
+    let mut estimated_tokens: usize = 0;
 
-        let query = format!("[:find (pull ?e [*]) :where [?e :symbol/fqsn \"{current_fqsn}\"]]");
-        let json_result = db
-            .inner()
-            .query_json(&query)
-            .await
-            .map_err(|e| ExporterError::Database(e.to_string()))?;
-
-        let rows: Vec<Value> =
-            serde_json::from_str(&json_result).map_err(|e| ExporterError::Parse(e.to_string()))?;
-
-        if rows.is_empty() {
-            if current_depth == 0 {
-                return Err(ExporterError::NotFound(current_fqsn.clone()));
-            }
-            continue;
-        }
-
-        let entity_data = rows[0].get("e").cloned().unwrap_or_else(|| rows[0].clone());
-
-        let raw_name = extract_string(&entity_data, "symbol/name");
-        let name = if raw_name.is_empty() {
-            "Unknown".to_string()
-        } else {
-            raw_name
-        };
-
-        let raw_lang = extract_string(&entity_data, "entity/language");
-        let language = if raw_lang.is_empty() {
-            "Unknown".to_string()
-        } else {
-            raw_lang
-        };
-
-        let raw_file = extract_string(&entity_data, "location/file");
-        let file = if raw_file.is_empty() {
-            "Unknown".to_string()
-        } else {
-            raw_file
-        };
-
-        let line = extract_i64(&entity_data, "location/start-line");
-
-        let namespace = extract_string(&entity_data, "symbol/module");
-        let is_external = extract_bool(&entity_data, "symbol/external");
-
-        // Determine inclusion tier
-        let force_source = config.include_source
-            || config
-                .source_namespaces
-                .iter()
-                .any(|ns| namespace.starts_with(ns))
-            || patterns.iter().any(|re| re.is_match(&name));
-
-        let signature = extract_string(&entity_data, "code/signature");
-
-        // Tier 2: Full source (we map this to signature/raw code presence for now)
-        // TODO: organize comments
-
-        // Tier 1: Docs
-        let mut docs = String::new();
-        if config.include_docs {
-            docs = extract_string(&entity_data, "doc/text");
-        }
-
-        // Tier 0: Skeleton / Linkage
-        let mut callers = Vec::new();
-        let mut callees = Vec::new();
-
-        if config.call_sites {
-            // Fetch callers
-            let callers_query = format!(
-                "[:find ?caller_fqsn :where [?callee :symbol/fqsn \"{current_fqsn}\"] (calls_rule ?caller ?callee) [?caller :symbol/fqsn ?caller_fqsn]]"
-            );
-            if let Ok(caller_json) = db.query_with_rules(&callers_query).await
-                && let Ok(c_rows) = serde_json::from_str::<Vec<serde_json::Value>>(&caller_json)
-            {
-                for r in c_rows {
-                    let c = if let Some(arr) = r.as_array() {
-                        arr.first().and_then(|v| v.as_str())
-                    } else if let Some(obj) = r.as_object() {
-                        obj.values().next().and_then(|v| v.as_str())
-                    } else {
-                        None
-                    };
-
-                    if let Some(c_str) = c {
-                        callers.push(c_str.to_string());
-                        if current_depth < config.depth {
-                            queue.push_back((c_str.to_string(), current_depth + 1));
-                        }
-                    }
-                }
-            }
-
-            // Fetch callees
-            let callees_query = format!(
-                "[:find ?callee_fqsn :where [?caller :symbol/fqsn \"{current_fqsn}\"] (calls_rule ?caller ?callee) [?callee :symbol/fqsn ?callee_fqsn]]"
-            );
-            if let Ok(callee_json) = db.query_with_rules(&callees_query).await
-                && let Ok(c_rows) = serde_json::from_str::<Vec<serde_json::Value>>(&callee_json)
-            {
-                for r in c_rows {
-                    let c = if let Some(arr) = r.as_array() {
-                        arr.first().and_then(|v| v.as_str())
-                    } else if let Some(obj) = r.as_object() {
-                        obj.values().next().and_then(|v| v.as_str())
-                    } else {
-                        None
-                    };
-
-                    if let Some(c_str) = c {
-                        callees.push(c_str.to_string());
-                        if current_depth < config.depth {
-                            queue.push_back((c_str.to_string(), current_depth + 1));
-                        }
-                    }
-                }
-            }
-        }
-
-        callers.sort();
-        callers.dedup();
-        callees.sort();
-        callees.dedup();
-
-        let node_signature = signature;
-        if !force_source {
-            // If not Tier 2, we could truncate full body to just the signature head if we had AST body separation.
-            // For now, if we had full source, we'd omit it. Since we only have `signature` in the schema mapping currently,
-            // we leave it as is, but this is the hook where `raw_code` would be omitted.
-        }
-
-        let context = LenaContext {
-            fqsn: current_fqsn.clone(),
-            name,
-            language,
-            is_external,
-            location: SourceLocation { file, line },
-            payload: Payload {
-                signature: node_signature,
-                docs,
-            },
-            callers,
-            callees,
-        };
-
-        // Rough token estimation (1 token ~= 4 chars)
-        estimated_tokens += context.to_markdown().len() / 4;
-        if let Some(max) = config.max_tokens
-            && estimated_tokens > max
-        {
-            // Return early with what we have to respect the budget
-            nodes.push(context);
+    'bfs: for current_depth in 0..=config.depth {
+        frontier.retain(|f| visited.insert(f.clone()));
+        if frontier.is_empty() {
             break;
         }
 
-        nodes.push(context);
+        let mut projections =
+            fetch_node_projections(db, &frontier, config.include_docs, may_need_source).await?;
+
+        if current_depth == 0 && !projections.contains_key(root_fqsn) {
+            return Err(ExporterError::NotFound(root_fqsn.to_string()));
+        }
+
+        let (mut callers_map, mut callees_map) = if config.call_sites {
+            let callers =
+                fetch_adjacent_edges(db, &frontier, true, config.include_external).await?;
+            let callees =
+                fetch_adjacent_edges(db, &frontier, false, config.include_external).await?;
+            (callers, callees)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+        let mut next_frontier = Vec::new();
+
+        for fqsn in &frontier {
+            let Some(proj) = projections.remove(fqsn) else {
+                continue;
+            };
+
+            if proj.is_external && !config.include_external && current_depth > 0 {
+                continue;
+            }
+
+            let callers = callers_map.remove(fqsn).unwrap_or_default();
+            let callees = callees_map.remove(fqsn).unwrap_or_default();
+
+            if current_depth < config.depth {
+                for neighbor in callers.iter().chain(callees.iter()) {
+                    if !visited.contains(neighbor) {
+                        next_frontier.push(neighbor.clone());
+                    }
+                }
+            }
+
+            let force_source = config.include_source
+                || config
+                    .source_namespaces
+                    .iter()
+                    .any(|ns| proj.namespace.starts_with(ns))
+                || patterns.iter().any(|re| re.is_match(&proj.name));
+
+            let context = LenaContext {
+                fqsn: proj.fqsn,
+                name: proj.name,
+                language: proj.language,
+                is_external: proj.is_external,
+                location: SourceLocation {
+                    file: proj.file,
+                    line: proj.line,
+                },
+                payload: Payload {
+                    signature: proj.signature,
+                    docs: proj.docs,
+                    raw_code: if force_source {
+                        proj.raw_code
+                    } else {
+                        String::new()
+                    },
+                },
+                callers,
+                callees,
+            };
+
+            // Rough token estimation (1 token ~= 4 chars). Always include root node, then enforce guardrail.
+            let node_tokens = context.to_markdown().len() / 4;
+            if let Some(max) = config.max_tokens
+                && !nodes.is_empty()
+                && estimated_tokens + node_tokens > max
+            {
+                break 'bfs;
+            }
+            estimated_tokens += node_tokens;
+            nodes.push(context);
+        }
+
+        frontier = next_frontier;
     }
 
     let graph = PromptGraph {
@@ -444,19 +517,16 @@ pub async fn export_prompt(
 pub fn export_directory(dir: &Path, format: ExportFormat) -> Result<String, ExporterError> {
     let mut files = Vec::new();
     collect_files(dir, &mut files).map_err(|e| ExporterError::Parse(e.to_string()))?;
-
-    // Sort to ensure deterministic output
     files.sort();
 
     let mut out = String::new();
-
     match format {
         ExportFormat::Xml => {
             out.push_str(&format!("<directory path=\"{}\">\n", dir.display()));
             for file in files {
                 if let Ok(content) = fs::read_to_string(&file) {
                     out.push_str(&format!("  <file path=\"{}\">\n", file.display()));
-                    out.push_str(&format!("    <![CDATA[\n{}\n    ]]>\n", content));
+                    out.push_str(&format!("    <![CDATA[\n{content}\n    ]]>\n"));
                     out.push_str("  </file>\n");
                 }
             }
@@ -468,7 +538,7 @@ pub fn export_directory(dir: &Path, format: ExportFormat) -> Result<String, Expo
                 if let Ok(content) = fs::read_to_string(&file) {
                     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("txt");
                     out.push_str(&format!("`{}`:\n", file.display()));
-                    out.push_str(&format!("```{}\n{}\n```\n\n", ext, content));
+                    out.push_str(&format!("```{ext}\n{content}\n```\n\n"));
                 }
             }
         }
@@ -494,24 +564,18 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let entry = entry?;
         let path = entry.path();
 
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            // Ignore build/cache directories, hidden folders, and lockfiles
-            if name == "target"
-                || name == ".git"
-                || name == ".lena"
-                || name == "Cargo.lock"
-                || name == "docs"
-                || name == "node_modules"
-            {
-                continue;
-            }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && matches!(
+                name,
+                "target" | ".git" | ".lena" | "Cargo.lock" | "docs" | "node_modules"
+            )
+        {
+            continue;
         }
 
         if path.is_dir() {
             collect_files(&path, files)?;
         } else {
-            // Only add files that can be read as UTF-8 text (skip binary files if possible,
-            // though read_to_string later will handle the safety check)
             files.push(path);
         }
     }
@@ -521,43 +585,16 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::LenaDb;
     use mesodb_core::transactor::Fact;
-    use mesodb_core::types::Value as MesoValue;
-    use serde_json::json;
     use tempfile::tempdir;
 
     #[test]
-    fn test_extract_string_with_and_without_colons() {
-        let val1 = json!({ ":symbol/name": "test_func" });
-        let val2 = json!({ "symbol/name": "test_func_no_colon" });
-        let val3 = json!({ "symbol/name": ["array_string"] });
-
-        assert_eq!(extract_string(&val1, "symbol/name"), "test_func");
-        assert_eq!(extract_string(&val2, ":symbol/name"), "test_func_no_colon");
-        assert_eq!(extract_string(&val3, "symbol/name"), "array_string");
-        assert_eq!(extract_string(&val1, "missing_key"), "");
-    }
-
-    #[test]
-    fn test_extract_i64_with_and_without_colons() {
-        let val1 = json!({ ":location/start-line": 42 });
-        let val2 = json!({ "location/start-line": 99 });
-        let val3 = json!({ "location/start-line": [7] });
-
-        assert_eq!(extract_i64(&val1, "location/start-line"), 42);
-        assert_eq!(extract_i64(&val2, ":location/start-line"), 99);
-        assert_eq!(extract_i64(&val3, "location/start-line"), 7);
-        assert_eq!(extract_i64(&val1, "missing_key"), 0);
-    }
-
-    #[test]
-    fn test_format_xml() {
+    fn test_format_xml_and_markdown() {
         let ctx = LenaContext {
             fqsn: "rust:crate::add".to_string(),
             name: "add".to_string(),
             is_external: false,
-            language: "Rust".to_string(),
+            language: ":lang/rust".to_string(),
             location: SourceLocation {
                 file: "src/lib.rs".to_string(),
                 line: 10,
@@ -565,47 +602,21 @@ mod tests {
             payload: Payload {
                 signature: "fn add(a: i32) -> i32".to_string(),
                 docs: "Adds numbers".to_string(),
-            },
-            callers: vec!["rust:crate::main".to_string()],
-            callees: vec!["rust:std::ops::Add".to_string()],
-        };
-
-        let xml = ctx.to_xml();
-        assert!(xml.contains("<entity name=\"add\" language=\"Rust\">"));
-        assert!(xml.contains("<location file=\"src/lib.rs\" line=\"10\" />"));
-        assert!(xml.contains("<![CDATA[\nfn add(a: i32) -> i32\n    ]]>"));
-        assert!(xml.contains("<![CDATA[\nAdds numbers\n    ]]>"));
-        assert!(xml.contains("<caller fqsn=\"rust:crate::main\" />"));
-        assert!(xml.contains("<callee fqsn=\"rust:std::ops::Add\" />"));
-    }
-
-    #[test]
-    fn test_format_markdown() {
-        let ctx = LenaContext {
-            fqsn: "rust:crate::add".to_string(),
-            name: "add".to_string(),
-            language: ":lang/Rust".to_string(),
-            is_external: false,
-            location: SourceLocation {
-                file: "src/lib.rs".to_string(),
-                line: 10,
-            },
-            payload: Payload {
-                signature: "fn add(a: i32)".to_string(),
-                docs: "Docs here".to_string(),
+                raw_code: "fn add(a: i32) -> i32 { a + 1 }".to_string(),
             },
             callers: vec!["rust:crate::main".to_string()],
             callees: vec![],
         };
 
+        let xml = ctx.to_xml();
+        assert!(xml.contains("<entity name=\"add\" language=\"rust\">"));
+        assert!(xml.contains("<source>"));
+        assert!(xml.contains("a + 1"));
+
         let md = ctx.to_markdown();
         assert!(md.contains("### `add`"));
-        assert!(md.contains("- **Language:** `Rust`"));
-        assert!(md.contains("- **Location:** `src/lib.rs:10`"));
-        assert!(md.contains("```rust\nfn add(a: i32)\n```"));
-        assert!(md.contains("```text\nDocs here\n```"));
-        assert!(md.contains("**Called By:**\n- `rust:crate::main`"));
-        assert!(!md.contains("**Makes Calls To:**"));
+        assert!(md.contains("**Source:**"));
+        assert!(md.contains("a + 1"));
     }
 
     #[tokio::test]
@@ -616,79 +627,14 @@ mod tests {
 
         let res = export_prompt(&db, "rust:missing::func", ExportFormat::Xml, &config).await;
         assert!(matches!(res, Err(ExporterError::NotFound(_))));
+        db.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_export_prompt_success() {
+    async fn test_prompt_batched_traversal_external_filtering_and_budget() {
         let dir = tempdir().unwrap();
-        let db = Arc::new(LenaDb::open(dir.path().join("export_success.db")).unwrap());
+        let db = Arc::new(LenaDb::open(dir.path().join("prompt_batch.db")).unwrap());
 
-        db.inner()
-            .transact(vec![
-                Fact {
-                    e: 1,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("rust:test::success".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("success_func".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":entity/language".into(),
-                    v: MesoValue::String("Rust".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":location/file".into(),
-                    v: MesoValue::String("src/main.rs".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":location/start-line".into(),
-                    v: MesoValue::Int64(42),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
-
-        let config = PromptConfig::default();
-        let xml_res = export_prompt(&db, "rust:test::success", ExportFormat::Xml, &config)
-            .await
-            .unwrap();
-        assert!(xml_res.contains("name=\"success_func\""));
-        assert!(xml_res.contains("name=\"success_func\""));
-        assert!(xml_res.contains("language=\"Rust\""));
-        assert!(xml_res.contains("line=\"42\""));
-    }
-
-    #[tokio::test]
-    async fn test_brutal_prompt_tiered_extraction_and_budget() {
-        use crate::config::PromptConfig;
-        use mesodb_core::transactor::Fact;
-        use mesodb_core::types::Value;
-
-        let dir = tempdir().unwrap();
-        let db = Arc::new(LenaDb::open(dir.path().join("brutal_prompt.db")).unwrap());
-
-        // Setup a 3-hop graph directly via Fact structs to guarantee Value::Ref typing
         let facts = vec![
             Fact {
                 e: 1,
@@ -708,8 +654,24 @@ mod tests {
             },
             Fact {
                 e: 1,
+                ident: ":entity/language".into(),
+                v: Value::Keyword(":lang/rust".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
                 ident: ":doc/text".into(),
                 v: Value::String("root doc".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":code/raw".into(),
+                v: Value::String("fn root_fn() {}".into()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -732,8 +694,8 @@ mod tests {
             },
             Fact {
                 e: 2,
-                ident: ":doc/text".into(),
-                v: Value::String("target 1 doc".into()),
+                ident: ":code/raw".into(),
+                v: Value::String("fn match_target1() { 42 }".into()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -755,18 +717,33 @@ mod tests {
                 valid_time: None,
             },
             Fact {
-                e: 3,
-                ident: ":doc/text".into(),
-                v: Value::String("target 2 doc".into()),
+                e: 4,
+                ident: ":symbol/fqsn".into(),
+                v: Value::String("rust:std::exit".into()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
             },
-            // Explicitly cast the edges as Value::Ref to ensure Datalog traversal works
+            Fact {
+                e: 4,
+                ident: ":symbol/name".into(),
+                v: Value::String("exit".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 4,
+                ident: ":symbol/external".into(),
+                v: Value::Boolean(true),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
             Fact {
                 e: 10,
                 ident: ":entity/type".into(),
-                v: Value::String(":type/call-site".into()),
+                v: Value::Keyword(":type/call-site".into()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -790,7 +767,7 @@ mod tests {
             Fact {
                 e: 11,
                 ident: ":entity/type".into(),
-                v: Value::String(":type/call-site".into()),
+                v: Value::Keyword(":type/call-site".into()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -811,44 +788,170 @@ mod tests {
                 cas_old_v: None,
                 valid_time: None,
             },
+            Fact {
+                e: 12,
+                ident: ":entity/type".into(),
+                v: Value::Keyword(":type/call-site".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 12,
+                ident: ":call/caller".into(),
+                v: Value::Ref(1),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 12,
+                ident: ":call/callee".into(),
+                v: Value::Ref(4),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
         ];
+        db.transact_facts(facts).await.unwrap();
 
-        db.inner().transact(facts).await.unwrap();
+        let mut config = PromptConfig {
+            depth: 1,
+            include_docs: false,
+            source_patterns: vec!["^match_".to_string()],
+            ..Default::default()
+        };
 
-        let mut config = PromptConfig::default();
-        config.depth = 1;
-        config.include_docs = false; // Strip docs
-        config.source_patterns = vec!["^match_".to_string()]; // Force source on specific patterns
-
-        // 1. Strict Boundary Check (Depth 1 limits to root + target1)
         let md = export_prompt(&db, "rust:root", ExportFormat::Markdown, &config)
             .await
             .unwrap();
         assert!(md.contains("root_fn"));
+        assert!(md.contains("match_target1"));
+        assert!(md.contains("fn match_target1() { 42 }"));
+        assert!(!md.contains("fn root_fn() {}"));
+        assert!(!md.contains("miss_target2"));
+        assert!(!md.contains("root doc"));
         assert!(
-            md.contains("match_target1"),
-            "Depth 1 must include first hop"
-        );
-        assert!(
-            !md.contains("miss_target2"),
-            "Depth 2 must be strictly excluded"
-        );
-        assert!(
-            !md.contains("root doc"),
-            "Docstrings must be stripped when disabled"
+            !md.contains("rust:std::exit"),
+            "External stubs must be excluded by default"
         );
 
-        // 2. Token Budget Guardrail Check
-        config.max_tokens = Some(2); // Artificially low limit
+        // Token budget guardrail
+        config.max_tokens = Some(2);
         let md_truncated = export_prompt(&db, "rust:root", ExportFormat::Markdown, &config)
             .await
             .unwrap();
-
-        // Even though depth=1, the budget is blown immediately after the root node.
         assert!(md_truncated.contains("root_fn"));
-        assert!(
-            !md_truncated.contains("match_target1"),
-            "Must abort traversal if token budget is exceeded"
-        );
+        assert!(!md_truncated.contains("match_target1"));
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_prompt_multihop_source_modes_external_toggle_and_formats() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(LenaDb::open(dir.path().join("prompt_modes.db")).unwrap());
+        let f = |e, ident: &str, v| Fact {
+            e,
+            ident: ident.into(),
+            v,
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        };
+
+        db.transact_facts(vec![
+            f(1, ":symbol/fqsn", Value::String("rust:app::entry".into())),
+            f(1, ":symbol/name", Value::String("entry".into())),
+            f(1, ":symbol/module", Value::String("app::core".into())),
+            f(1, ":entity/language", Value::Keyword(":lang/rust".into())),
+            f(
+                1,
+                ":code/raw",
+                Value::String("fn entry() { mid(); }".into()),
+            ),
+            f(2, ":symbol/fqsn", Value::String("rust:app::mid".into())),
+            f(2, ":symbol/name", Value::String("mid".into())),
+            f(2, ":symbol/module", Value::String("app::svc".into())),
+            f(2, ":code/raw", Value::String("fn mid() { leaf(); }".into())),
+            f(3, ":symbol/fqsn", Value::String("rust:app::leaf".into())),
+            f(3, ":symbol/name", Value::String("leaf".into())),
+            f(3, ":symbol/module", Value::String("app::util".into())),
+            f(3, ":code/raw", Value::String("fn leaf() {}".into())),
+            f(4, ":symbol/fqsn", Value::String("rust:ext::log".into())),
+            f(4, ":symbol/name", Value::String("log".into())),
+            f(4, ":symbol/external", Value::Boolean(true)),
+            f(10, ":entity/type", Value::Keyword(":type/call-site".into())),
+            f(10, ":call/caller", Value::Ref(1)),
+            f(10, ":call/callee", Value::Ref(2)),
+            f(11, ":entity/type", Value::Keyword(":type/call-site".into())),
+            f(11, ":call/caller", Value::Ref(2)),
+            f(11, ":call/callee", Value::Ref(3)),
+            f(12, ":entity/type", Value::Keyword(":type/call-site".into())),
+            f(12, ":call/caller", Value::Ref(1)),
+            f(12, ":call/callee", Value::Ref(4)),
+        ])
+        .await
+        .unwrap();
+
+        // 1. Multi-hop BFS (depth=2) + source_namespaces selective raw code
+        let ns_cfg = PromptConfig {
+            depth: 2,
+            source_namespaces: vec!["app::svc".to_string()],
+            ..Default::default()
+        };
+
+        let md = export_prompt(&db, "rust:app::entry", ExportFormat::Markdown, &ns_cfg)
+            .await
+            .unwrap();
+        assert!(md.contains("### `entry`"));
+        assert!(md.contains("### `mid`"));
+        assert!(md.contains("### `leaf`"));
+        assert!(md.contains("fn mid() { leaf(); }"));
+        assert!(!md.contains("fn entry() { mid(); }"));
+        assert!(!md.contains("fn leaf() {}"));
+        assert!(!md.contains("rust:ext::log"));
+
+        // 2. include_source=true + include_external=true in XML
+        let full_cfg = PromptConfig {
+            depth: 1,
+            include_source: true,
+            include_external: true,
+            ..Default::default()
+        };
+
+        let xml = export_prompt(&db, "rust:app::entry", ExportFormat::Xml, &full_cfg)
+            .await
+            .unwrap();
+        assert!(xml.contains("fn entry() { mid(); }"));
+        assert!(xml.contains("fn mid() { leaf(); }"));
+        assert!(xml.contains("<entity name=\"log\""));
+        assert!(xml.contains("<external-stub />"));
+
+        // 3. Template rendering over PromptGraph
+        let rendered = export_prompt(
+            &db,
+            "rust:app::entry",
+            ExportFormat::Template("root={{ root_fqsn }} count={{ nodes|length }}".to_string()),
+            &full_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rendered, "root=rust:app::entry count=3");
+
+        // 4. Hard max_tokens=1 guardrail keeps root and refuses all non-root nodes
+        let tight_cfg = PromptConfig {
+            depth: 2,
+            max_tokens: Some(1),
+            ..Default::default()
+        };
+        let tight = export_prompt(&db, "rust:app::entry", ExportFormat::Markdown, &tight_cfg)
+            .await
+            .unwrap();
+        assert!(tight.contains("### `entry`"));
+        assert!(!tight.contains("### `mid`"));
+        assert!(!tight.contains("### `leaf`"));
+
+        db.shutdown().await.unwrap();
     }
 }

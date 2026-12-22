@@ -56,7 +56,9 @@ impl FactValidator {
         for (e, attrs) in &entity_map {
             let ent_type = attrs.get(ATTR_ENTITY_TYPE).copied().unwrap_or("");
             let clean_ent_type = ent_type.trim_matches(|c| c == '"' || c == '\\');
-            let is_external = attrs.get(ATTR_SYMBOL_EXTERNAL).is_some();
+            let is_external = attrs
+                .get(ATTR_SYMBOL_EXTERNAL)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
 
             if clean_ent_type == TYPE_CALL_SITE {
                 // Call sites must have both caller and callee
@@ -110,11 +112,13 @@ impl FactValidator {
                         attr: ATTR_LOC_FILE,
                     });
                 }
+
                 if let Some(module) = attrs.get(ATTR_SYMBOL_MODULE) {
-                    if module.ends_with(".rs")
-                        || module.ends_with(".go")
-                        || module.ends_with(".clj")
-                    {
+                    const FORBIDDEN_EXTS: &[&str] = &[
+                        ".rs", ".go", ".clj", ".cljs", ".cljc", ".py", ".js", ".jsx", ".ts",
+                        ".tsx", ".java", ".php", ".rb", ".sh",
+                    ];
+                    if FORBIDDEN_EXTS.iter().any(|ext| module.ends_with(ext)) {
                         errors.push(ValidationError::InvalidModuleScope {
                             entity: *e,
                             module: (*module).to_string(),

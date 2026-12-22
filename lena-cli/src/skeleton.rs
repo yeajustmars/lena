@@ -16,20 +16,17 @@ pub async fn run(
     depth: usize,
     format: &str,
     by_callee: bool,
+    include_external: bool,
 ) -> Result<()> {
     let skel_format = match format.to_lowercase().as_str() {
-        "mermaid" => SkeletonFormat::Mermaid,
         "dot" => SkeletonFormat::Dot,
         "indented" | "text" => SkeletonFormat::Indented,
-        _ => {
-            eprintln!("Invalid format. Use 'indented', 'mermaid', or 'dot'.");
-            return Ok(());
-        }
+        "mermaid" => SkeletonFormat::Mermaid,
+        _ => anyhow::bail!("Invalid format. Use 'indented', 'mermaid', or 'dot'."),
     };
 
-    match generate_skeleton(db, fqsn, depth, skel_format, by_callee).await {
-        Ok(output) => println!("{output}"),
-        Err(e) => eprintln!("Failed to generate skeleton: {e}"),
-    }
+    let output =
+        generate_skeleton(db, fqsn, depth, skel_format, by_callee, include_external).await?;
+    println!("{output}");
     Ok(())
 }

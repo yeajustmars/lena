@@ -18,7 +18,7 @@ impl<'a> HtmlRenderer<'a> {
 
         // Register the badge mapping as a MiniJinja filter
         env.add_filter("badge_class", |kind: String| -> String {
-            crate::docgen::ir::SymbolKind::from_str(&kind)
+            crate::docgen::ir::SymbolKind::from_kind_str(&kind)
                 .badge_class()
                 .to_string()
         });

@@ -4,13 +4,16 @@
 #![warn(clippy::all, clippy::pedantic)]
 
 use anyhow::Result;
-use lena_core::db::LenaDb;
+use lena_core::db::{LenaDb, QueryOptions};
 use std::sync::Arc;
 
-pub async fn run(db: &Arc<LenaDb>, query: &str) -> Result<()> {
-    match db.query_with_rules(query).await {
-        Ok(json) => println!("{json}"),
-        Err(e) => eprintln!("Query error: {e}"),
+pub async fn run(db: &Arc<LenaDb>, query: &str, explain: bool) -> Result<()> {
+    if explain {
+        let plan = db.explain(query, QueryOptions::default()).await?;
+        println!("{plan}");
+    } else {
+        let json = db.query_with_rules(query).await?;
+        println!("{json}");
     }
     Ok(())
 }

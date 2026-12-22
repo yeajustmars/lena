@@ -1,17 +1,20 @@
 // lena-core/src/docgen/mod.rs
 
 use anyhow::Result;
-use serde_json::Value;
+use mesodb_core::db::QueryOptions;
 use std::collections::{BTreeMap, HashMap};
 
 pub mod html;
 pub mod ir;
 pub mod mdbook;
 
-use crate::db::LenaDb;
-use crate::docgen::ir::{
-    DocGraph, DocLanguage, DocModule, DocNeighborhood, DocPackage, DocSymbol, NeighborRef,
-    SearchEntry, SymbolKind,
+use crate::{
+    arrow_decode::{col_i64, col_string_or_empty, collect_string_pair_cols},
+    db::LenaDb,
+    docgen::ir::{
+        DocGraph, DocLanguage, DocModule, DocNeighborhood, DocPackage, DocSymbol, NeighborRef,
+        SearchEntry, SymbolKind,
+    },
 };
 
 pub struct DocGenOptions {
@@ -32,9 +35,9 @@ impl<'a> DocGraphBuilder<'a> {
     }
 
     pub async fn build(self) -> Result<DocGraph> {
-        let raw_symbols = self.fetch_all_symbols().await?;
+        let raw_symbols = self.fetch_all_internal_symbols().await?;
 
-        let mut symbols_map = HashMap::new();
+        let mut symbols_map = HashMap::with_capacity(raw_symbols.len());
         for sym in &raw_symbols {
             symbols_map.insert(sym.fqsn.clone(), sym.clone());
         }
@@ -42,7 +45,6 @@ impl<'a> DocGraphBuilder<'a> {
         let (callers_map, callees_map) = self.fetch_call_graph_edges(&symbols_map).await?;
 
         let mut languages: BTreeMap<String, DocLanguage> = BTreeMap::new();
-
         let mut search_index: Vec<SearchEntry> = Vec::new();
 
         let excludes: Vec<regex::Regex> = self
@@ -61,13 +63,12 @@ impl<'a> DocGraphBuilder<'a> {
             let callers = callers_map.get(&fqsn).cloned().unwrap_or_default();
             let callees = callees_map.get(&fqsn).cloned().unwrap_or_default();
 
-            // Calculate context-aware display name (e.g. `Server.Close` or `Router::nest`)
             let display_name = if let Some(c) = &raw.container {
                 match raw.language.to_lowercase().as_str() {
                     "go" | "java" | "javascript" | "python" | "c#" | "typescript" => {
-                        format!("{}.{}", c, raw.name)
+                        format!("{c}.{}", raw.name)
                     }
-                    _ => format!("{}::{}", c, raw.name), // Rust, C++, PHP, etc.
+                    _ => format!("{c}::{}", raw.name),
                 }
             } else {
                 raw.name.clone()
@@ -79,12 +80,6 @@ impl<'a> DocGraphBuilder<'a> {
                 mermaid_chart: None,
             };
             neighborhood.generate_mermaid(&display_name);
-
-            // Skip external stubs from getting dedicated doc pages, search entries,
-            // and being rendered in caller/callee graphs.
-            if raw.is_external {
-                continue;
-            }
 
             let summary = raw
                 .docstring
@@ -149,7 +144,6 @@ impl<'a> DocGraphBuilder<'a> {
             mod_entry.symbols.push(doc_symbol);
         }
 
-        // Sort symbols for deterministic layout
         for lang in languages.values_mut() {
             for pkg in lang.packages.values_mut() {
                 for module in pkg.modules.values_mut() {
@@ -171,109 +165,119 @@ impl<'a> DocGraphBuilder<'a> {
         })
     }
 
-    async fn fetch_all_symbols(&self) -> Result<Vec<RawSymbol>> {
-        let query = "[:find (pull ?e [*]) :where [?e :symbol/fqsn ?fqsn]]";
+    async fn fetch_all_internal_symbols(&self) -> Result<Vec<RawSymbol>> {
+        let query =
+            "[:find ?fqsn ?name ?kind ?lang ?sig ?doc ?file ?line ?module ?submod ?container
+                      :where
+                      [?e :symbol/fqsn ?fqsn]
+                      (not [?e :symbol/external true])
+                      [(get-else $ ?e :symbol/name \"\") ?name]
+                      [(get-else $ ?e :symbol/kind :kind/unknown) ?kind]
+                      [(get-else $ ?e :entity/language :lang/generic) ?lang]
+                      [(get-else $ ?e :code/signature \"\") ?sig]
+                      [(get-else $ ?e :doc/text \"\") ?doc]
+                      [(get-else $ ?e :location/file \"\") ?file]
+                      [(get-else $ ?e :location/start-line 0) ?line]
+                      [(get-else $ ?e :symbol/module \"\") ?module]
+                      [(get-else $ ?e :symbol/submodule \"\") ?submod]
+                      [(get-else $ ?e :symbol/container \"\") ?container]]";
 
-        let results_json = self.db.query_json(query).await?;
-        let rows: Vec<Value> = serde_json::from_str(&results_json)?;
+        let batches = self
+            .db
+            .query_batches(query, QueryOptions::default())
+            .await?;
 
         let mut symbols = Vec::new();
-        for row in rows {
-            let data = row.get("e").unwrap_or(&row);
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let fqsn = col_string_or_empty(batch, 0, row);
+                let name = col_string_or_empty(batch, 1, row);
+                if fqsn.is_empty() || name.is_empty() {
+                    continue;
+                }
 
-            let fqsn = extract_string(data, "symbol/fqsn");
-            if fqsn.is_empty() {
-                continue;
-            }
+                let kind_str = col_string_or_empty(batch, 2, row)
+                    .replace(":type/", "")
+                    .replace(":kind/", "")
+                    .replace(':', "");
 
-            let name = extract_string(data, "symbol/name");
-            if name.is_empty() {
-                continue;
-            }
+                let raw_lang = col_string_or_empty(batch, 3, row);
+                let language = raw_lang
+                    .trim_start_matches(":lang/")
+                    .trim_start_matches(':')
+                    .to_string();
 
-            let kind_str = extract_string(data, "symbol/kind")
-                .replace(":type/", "")
-                .replace(":kind/", "")
-                .replace(':', "");
-
-            let language = extract_string(data, "entity/language").replace(":lang/", "");
-
-            let is_external = extract_bool(data, "symbol/external");
-
-            let sig_raw = extract_string(data, "code/signature");
-            let sig_str = if sig_raw.is_empty() {
-                None
-            } else {
-                Some(sig_raw.replace("\\n", "\n"))
-            };
-
-            let doc_raw = extract_string(data, "doc/text");
-            let doc_str = if doc_raw.is_empty() {
-                None
-            } else {
-                Some(doc_raw.replace("\\n", "\n"))
-            };
-
-            let file_path = extract_string(data, "location/file");
-            let line_val = extract_i64(data, "location/start-line");
-            let line = if line_val > 0 {
-                Some(line_val as usize)
-            } else {
-                None
-            };
-
-            let module = extract_string(data, "symbol/module");
-
-            let submod_raw = extract_string(data, "symbol/submodule");
-            let submodule = if submod_raw.is_empty() {
-                None
-            } else {
-                Some(submod_raw)
-            };
-
-            let cont_raw = extract_string(data, "symbol/container");
-            let container = if cont_raw.is_empty() {
-                None
-            } else {
-                Some(cont_raw)
-            };
-
-            // Determine the top-level package boundary for UI grouping
-            let mut package = module.split("::").next().unwrap_or(&module).to_string();
-            if package == module {
-                package = module.split('/').next().unwrap_or(&module).to_string();
-            }
-            if package == module {
-                package = module.split('.').next().unwrap_or(&module).to_string();
-            }
-            if package.is_empty() {
-                package = "root".to_string();
-            }
-
-            symbols.push(RawSymbol {
-                fqsn,
-                name,
-                kind: SymbolKind::from_str(&kind_str),
-                signature: sig_str,
-                docstring: doc_str,
-                file_path,
-                line,
-                language: if language.is_empty() {
-                    "generic".to_string()
+                let sig_raw = col_string_or_empty(batch, 4, row);
+                let signature = if sig_raw.is_empty() {
+                    None
                 } else {
-                    language
-                },
-                package,
-                module: if module.is_empty() {
-                    "root".to_string()
+                    Some(sig_raw.replace("\\n", "\n"))
+                };
+
+                let doc_raw = col_string_or_empty(batch, 5, row);
+                let docstring = if doc_raw.is_empty() {
+                    None
                 } else {
-                    module
-                },
-                submodule,
-                container,
-                is_external,
-            });
+                    Some(doc_raw.replace("\\n", "\n"))
+                };
+
+                let file_path = col_string_or_empty(batch, 6, row);
+                let line = col_i64(batch, 7, row)
+                    .filter(|&l| l > 0)
+                    .map(|l| l as usize);
+
+                let module = col_string_or_empty(batch, 8, row);
+
+                let submod_raw = col_string_or_empty(batch, 9, row);
+                let submodule = if submod_raw.is_empty() {
+                    None
+                } else {
+                    Some(submod_raw)
+                };
+
+                let cont_raw = col_string_or_empty(batch, 10, row);
+                let container = if cont_raw.is_empty() {
+                    None
+                } else {
+                    Some(cont_raw)
+                };
+
+                let mut package = module.split("::").next().unwrap_or(&module).to_string();
+                if package == module {
+                    package = module.split('/').next().unwrap_or(&module).to_string();
+                }
+                if package == module {
+                    package = module.split('.').next().unwrap_or(&module).to_string();
+                }
+                if package.is_empty() {
+                    package = "root".to_string();
+                }
+
+                symbols.push(RawSymbol {
+                    fqsn,
+                    name,
+                    kind: SymbolKind::from_kind_str(&kind_str),
+                    signature,
+                    docstring,
+                    file_path,
+                    line,
+                    language: if language.is_empty() {
+                        "generic".to_string()
+                    } else {
+                        language
+                    },
+                    package,
+                    module: if module.is_empty() {
+                        "root".to_string()
+                    } else {
+                        module
+                    },
+                    submodule,
+                    container,
+                });
+            }
         }
+
         Ok(symbols)
     }
 
@@ -284,73 +288,32 @@ impl<'a> DocGraphBuilder<'a> {
         HashMap<String, Vec<NeighborRef>>,
         HashMap<String, Vec<NeighborRef>>,
     )> {
-        let query = r#"
-            [:find ?caller_fqsn ?callee_fqsn
-             :where
-             [?c :call/caller ?caller_eid]
-             [?c :call/callee ?callee_eid]
-             [?caller_eid :symbol/fqsn ?caller_fqsn]
-             [?callee_eid :symbol/fqsn ?callee_fqsn]]
-        "#;
+        let query = "[:find ?caller_fqsn ?callee_fqsn
+                      :where
+                      [?c :entity/type :type/call-site]
+                      [?c :call/caller ?caller_eid]
+                      [?c :call/callee ?callee_eid]
+                      [?caller_eid :symbol/fqsn ?caller_fqsn]
+                      [?callee_eid :symbol/fqsn ?callee_fqsn]
+                      (not [?caller_eid :symbol/external true])
+                      (not [?callee_eid :symbol/external true])]";
 
-        let results_json = self.db.query_json(query).await?;
-        let rows: Vec<Value> = serde_json::from_str(&results_json)?;
+        let batches = self
+            .db
+            .query_batches(query, QueryOptions::default())
+            .await?;
 
         let mut callers_map: HashMap<String, Vec<NeighborRef>> = HashMap::new();
         let mut callees_map: HashMap<String, Vec<NeighborRef>> = HashMap::new();
 
-        for row in rows {
-            let (caller_fqsn, callee_fqsn) = match &row {
-                Value::Array(arr) => {
-                    let caller = arr
-                        .first()
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let callee = arr
-                        .get(1)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    (caller, callee)
-                }
-                Value::Object(_) => {
-                    let caller = {
-                        let s = extract_string(&row, "?caller_fqsn");
-                        if s.is_empty() {
-                            extract_string(&row, "caller_fqsn")
-                        } else {
-                            s
-                        }
-                    };
-                    let callee = {
-                        let s = extract_string(&row, "?callee_fqsn");
-                        if s.is_empty() {
-                            extract_string(&row, "callee_fqsn")
-                        } else {
-                            s
-                        }
-                    };
-                    (caller, callee)
-                }
-                _ => continue,
-            };
-
-            if caller_fqsn.is_empty() || callee_fqsn.is_empty() {
-                continue;
-            }
-
+        for (caller_fqsn, callee_fqsn) in collect_string_pair_cols(&batches) {
             let caller_sym = symbols_map.get(&caller_fqsn);
             let callee_sym = symbols_map.get(&callee_fqsn);
 
-            let caller_is_external = caller_sym.map_or(true, |s| s.is_external);
-            let callee_is_external = callee_sym.map_or(true, |s| s.is_external);
-
-            // Fetch display names to show containers in Mermaid graphs
             let caller_name = caller_sym
                 .map(|s| {
                     if let Some(c) = &s.container {
-                        format!("{}::{}", c, s.name)
+                        format!("{c}::{}", s.name)
                     } else {
                         s.name.clone()
                     }
@@ -361,7 +324,7 @@ impl<'a> DocGraphBuilder<'a> {
             let callee_name = callee_sym
                 .map(|s| {
                     if let Some(c) = &s.container {
-                        format!("{}::{}", c, s.name)
+                        format!("{c}::{}", s.name)
                     } else {
                         s.name.clone()
                     }
@@ -369,28 +332,23 @@ impl<'a> DocGraphBuilder<'a> {
                 .unwrap_or_else(|| callee_fqsn.clone());
             let callee_file = callee_sym.map(|s| s.file_path.clone()).unwrap_or_default();
 
-            let caller_ref = NeighborRef {
-                fqsn: caller_fqsn.clone(),
-                name: caller_name,
-                file_path: caller_file,
-            };
+            callers_map
+                .entry(callee_fqsn.clone())
+                .or_default()
+                .push(NeighborRef {
+                    fqsn: caller_fqsn.clone(),
+                    name: caller_name,
+                    file_path: caller_file,
+                });
 
-            let callee_ref = NeighborRef {
-                fqsn: callee_fqsn.clone(),
-                name: callee_name,
-                file_path: callee_file,
-            };
-
-            if !caller_is_external {
-                callers_map
-                    .entry(callee_fqsn.clone())
-                    .or_default()
-                    .push(caller_ref);
-            }
-
-            if !callee_is_external {
-                callees_map.entry(caller_fqsn).or_default().push(callee_ref);
-            }
+            callees_map
+                .entry(caller_fqsn)
+                .or_default()
+                .push(NeighborRef {
+                    fqsn: callee_fqsn,
+                    name: callee_name,
+                    file_path: callee_file,
+                });
         }
 
         Ok((callers_map, callees_map))
@@ -411,103 +369,120 @@ struct RawSymbol {
     module: String,
     submodule: Option<String>,
     container: Option<String>,
-    is_external: bool,
-}
-
-fn extract_string(val: &Value, key: &str) -> String {
-    let key_with_colon = format!(":{key}");
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key))
-        .and_then(|v| {
-            v.as_str().map(ToString::to_string).or_else(|| {
-                v.as_array()
-                    .and_then(|arr| arr.first()?.as_str().map(ToString::to_string))
-            })
-        })
-        .unwrap_or_default()
-}
-
-fn extract_i64(val: &Value, key: &str) -> i64 {
-    let key_with_colon = format!(":{key}");
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_array().and_then(|arr| arr.first()?.as_i64()))
-        })
-        .unwrap_or(0)
-}
-
-fn extract_bool(val: &Value, key: &str) -> bool {
-    let key_with_colon = format!(":{key}");
-    val.get(&key_with_colon)
-        .or_else(|| val.get(key))
-        .and_then(|v| {
-            v.as_bool()
-                .or_else(|| v.as_array().and_then(|arr| arr.first()?.as_bool()))
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::LenaDb;
-    use mesodb_core::transactor::Fact;
-    use mesodb_core::types::Value as MesoValue;
+    use mesodb_core::{transactor::Fact, types::Value as MesoValue};
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn test_docgraph_builder_extraction() {
+    async fn test_docgraph_builder_extraction_and_external_exclusion() {
         let dir = tempdir().unwrap();
         let db = LenaDb::open(dir.path().join("docgen.db")).unwrap();
 
-        // Seed mock symbol with explicitly defined modularity attributes
-        db.inner()
-            .transact(vec![
-                Fact {
-                    e: 1,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("rust:crate::func".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("func".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":entity/language".into(),
-                    v: MesoValue::String("Rust".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/module".into(),
-                    v: MesoValue::String("core".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/container".into(),
-                    v: MesoValue::String("MyStruct".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
+        db.transact_facts(vec![
+            Fact {
+                e: 1,
+                ident: ":symbol/fqsn".into(),
+                v: MesoValue::String("rust:crate::func".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":symbol/name".into(),
+                v: MesoValue::String("func".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":entity/language".into(),
+                v: MesoValue::Keyword(":lang/rust".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":symbol/module".into(),
+                v: MesoValue::String("core".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":symbol/container".into(),
+                v: MesoValue::String("MyStruct".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":location/file".into(),
+                v: MesoValue::String("src/lib.rs".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            // External stub + edge
+            Fact {
+                e: 2,
+                ident: ":symbol/fqsn".into(),
+                v: MesoValue::String("rust:std::process::exit".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 2,
+                ident: ":symbol/name".into(),
+                v: MesoValue::String("exit".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 2,
+                ident: ":symbol/external".into(),
+                v: MesoValue::Boolean(true),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 3,
+                ident: ":entity/type".into(),
+                v: MesoValue::Keyword(":type/call-site".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 3,
+                ident: ":call/caller".into(),
+                v: MesoValue::Ref(1),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 3,
+                ident: ":call/callee".into(),
+                v: MesoValue::Ref(2),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+        ])
+        .await
+        .unwrap();
 
         let options = DocGenOptions {
             project_name: "TestProject".into(),
@@ -516,279 +491,154 @@ mod tests {
             exclude_patterns: Vec::new(),
         };
 
-        let builder = DocGraphBuilder::new(&db, options);
-        let graph = builder.build().await.unwrap();
-
-        assert_eq!(graph.project_name, "TestProject");
-        assert!(graph.languages.contains_key("Rust"));
-
-        let rust_lang = graph.languages.get("Rust").unwrap();
-        assert!(rust_lang.packages.contains_key("core"));
-
-        let core_pkg = rust_lang.packages.get("core").unwrap();
-        let module = core_pkg.modules.get("core").unwrap();
-        let symbol = &module.symbols[0];
-
-        // Assert container display name logic triggered
-        assert_eq!(symbol.name, "MyStruct::func");
-        assert_eq!(symbol.container, Some("MyStruct".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_docgraph_skips_external_symbols() {
-        let dir = tempdir().unwrap();
-        let db = LenaDb::open(dir.path().join("docgen_ext.db")).unwrap();
-
-        db.inner()
-            .transact(vec![
-                Fact {
-                    e: 1,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("go:fmt/Println".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("Println".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/external".into(),
-                    v: MesoValue::Boolean(true),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
-
-        let options = DocGenOptions {
-            project_name: "Test".into(),
-            version: "1.0.0".into(),
-            custom_css: None,
-            exclude_patterns: Vec::new(),
-        };
-
         let graph = DocGraphBuilder::new(&db, options).build().await.unwrap();
-
-        assert!(
-            graph.languages.is_empty(),
-            "External symbols should not pollute the main documentation tree"
-        );
-        assert!(
-            graph.search_index.is_empty(),
-            "External symbols should not appear in search results"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_docgraph_language_specific_display_name_formatting() {
-        let dir = tempdir().unwrap();
-        let db = LenaDb::open(dir.path().join("docgen_lang.db")).unwrap();
-
-        // Seed a Go method (should format as Server.Close)
-        db.inner()
-            .transact(vec![
-                Fact {
-                    e: 10,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("go:net/http.Server.Close".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 10,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("Close".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 10,
-                    ident: ":entity/language".into(),
-                    v: MesoValue::String("go".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 10,
-                    ident: ":symbol/module".into(),
-                    v: MesoValue::String("net/http".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 10,
-                    ident: ":symbol/container".into(),
-                    v: MesoValue::String("Server".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 10,
-                    ident: ":location/file".into(),
-                    v: MesoValue::String("server.go".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
-
-        let options = DocGenOptions {
-            project_name: "GoTest".into(),
-            version: "1.0.0".into(),
-            custom_css: None,
-            exclude_patterns: Vec::new(),
-        };
-
-        let graph = DocGraphBuilder::new(&db, options).build().await.unwrap();
-        let go_lang = graph.languages.get("go").unwrap();
-        let pkg = go_lang.packages.get("net").unwrap();
-        let module = pkg.modules.get("net/http").unwrap();
-
-        assert_eq!(module.symbols[0].name, "Server.Close");
-    }
-
-    #[tokio::test]
-    async fn test_docgraph_call_edges_exclude_external_stubs() {
-        let dir = tempdir().unwrap();
-        let db = LenaDb::open(dir.path().join("docgen_edges.db")).unwrap();
-
-        // Internal caller referencing external callee
-        db.inner()
-            .transact(vec![
-                Fact {
-                    e: 1,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("rust:app::main".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("main".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":symbol/module".into(),
-                    v: MesoValue::String("app".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":entity/language".into(),
-                    v: MesoValue::String("rust".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 1,
-                    ident: ":location/file".into(),
-                    v: MesoValue::String("src/main.rs".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                // External stub
-                Fact {
-                    e: 2,
-                    ident: ":symbol/fqsn".into(),
-                    v: MesoValue::String("rust:std::process::exit".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 2,
-                    ident: ":symbol/name".into(),
-                    v: MesoValue::String("exit".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 2,
-                    ident: ":symbol/external".into(),
-                    v: MesoValue::Boolean(true),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                // Call edge
-                Fact {
-                    e: 3,
-                    ident: ":entity/type".into(),
-                    v: MesoValue::String(":type/call-site".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 3,
-                    ident: ":call/caller".into(),
-                    v: MesoValue::Ref(1),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 3,
-                    ident: ":call/callee".into(),
-                    v: MesoValue::Ref(2),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
-
-        let options = DocGenOptions {
-            project_name: "EdgeTest".into(),
-            version: "1.0.0".into(),
-            custom_css: None,
-            exclude_patterns: Vec::new(),
-        };
-
-        let graph = DocGraphBuilder::new(&db, options).build().await.unwrap();
-        let app_module = graph
-            .languages
-            .get("rust")
-            .unwrap()
+        let rust_lang = graph.languages.get("rust").unwrap();
+        let module = rust_lang
             .packages
-            .get("app")
+            .get("core")
             .unwrap()
             .modules
-            .get("app")
+            .get("core")
             .unwrap();
-        let main_sym = &app_module.symbols[0];
+        let symbol = &module.symbols[0];
 
-        assert_eq!(
-            main_sym.neighborhood.callees.len(),
-            0,
-            "External stubs should be excluded from the generated documentation graph"
+        assert_eq!(symbol.name, "MyStruct::func");
+        assert!(symbol.neighborhood.callees.is_empty());
+        assert_eq!(graph.search_index.len(), 1);
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_docgraph_container_display_names_internal_edges_and_excludes() {
+        let dir = tempdir().unwrap();
+        let db = LenaDb::open(dir.path().join("docgen_langs.db")).unwrap();
+        let f = |e, ident: &str, v| Fact {
+            e,
+            ident: ident.into(),
+            v,
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        };
+
+        db.transact_facts(vec![
+            // Rust container -> MyStruct::run
+            f(
+                1,
+                ":symbol/fqsn",
+                MesoValue::String("rust:core::MyStruct::run".into()),
+            ),
+            f(1, ":symbol/name", MesoValue::String("run".into())),
+            f(
+                1,
+                ":entity/language",
+                MesoValue::Keyword(":lang/rust".into()),
+            ),
+            f(1, ":symbol/module", MesoValue::String("core".into())),
+            f(1, ":symbol/container", MesoValue::String("MyStruct".into())),
+            f(1, ":location/file", MesoValue::String("src/core.rs".into())),
+            // Python container -> Worker.process
+            f(
+                2,
+                ":symbol/fqsn",
+                MesoValue::String("python:pkg.worker::Worker.process".into()),
+            ),
+            f(2, ":symbol/name", MesoValue::String("process".into())),
+            f(
+                2,
+                ":entity/language",
+                MesoValue::Keyword(":lang/python".into()),
+            ),
+            f(2, ":symbol/module", MesoValue::String("pkg.worker".into())),
+            f(2, ":symbol/container", MesoValue::String("Worker".into())),
+            f(
+                2,
+                ":location/file",
+                MesoValue::String("pkg/worker.py".into()),
+            ),
+            // Excluded internal file
+            f(
+                3,
+                ":symbol/fqsn",
+                MesoValue::String("rust:gen::auto_fn".into()),
+            ),
+            f(3, ":symbol/name", MesoValue::String("auto_fn".into())),
+            f(
+                3,
+                ":entity/language",
+                MesoValue::Keyword(":lang/rust".into()),
+            ),
+            f(
+                3,
+                ":location/file",
+                MesoValue::String("generated/stub.rs".into()),
+            ),
+            // External caller calling internal symbol 1
+            f(
+                4,
+                ":symbol/fqsn",
+                MesoValue::String("rust:ext::caller".into()),
+            ),
+            f(4, ":symbol/name", MesoValue::String("caller".into())),
+            f(4, ":symbol/external", MesoValue::Boolean(true)),
+            // Internal call 1 -> 2
+            f(
+                10,
+                ":entity/type",
+                MesoValue::Keyword(":type/call-site".into()),
+            ),
+            f(10, ":call/caller", MesoValue::Ref(1)),
+            f(10, ":call/callee", MesoValue::Ref(2)),
+            // External call 4 -> 1 (must be filtered out)
+            f(
+                11,
+                ":entity/type",
+                MesoValue::Keyword(":type/call-site".into()),
+            ),
+            f(11, ":call/caller", MesoValue::Ref(4)),
+            f(11, ":call/callee", MesoValue::Ref(1)),
+        ])
+        .await
+        .unwrap();
+
+        let graph = DocGraphBuilder::new(
+            &db,
+            DocGenOptions {
+                project_name: "MultiLang".into(),
+                version: "0.1.0".into(),
+                custom_css: None,
+                exclude_patterns: vec!["^generated/".into()],
+            },
+        )
+        .build()
+        .await
+        .unwrap();
+
+        let rust_sym = &graph.languages["rust"].packages["core"].modules["core"].symbols[0];
+        assert_eq!(rust_sym.name, "MyStruct::run");
+        assert!(
+            rust_sym.neighborhood.callers.is_empty(),
+            "External caller edge must be excluded"
         );
+        assert_eq!(rust_sym.neighborhood.callees.len(), 1);
+        assert_eq!(
+            rust_sym.neighborhood.callees[0].fqsn,
+            "python:pkg.worker::Worker.process"
+        );
+
+        let py_sym = &graph.languages["python"].packages["pkg"].modules["pkg.worker"].symbols[0];
+        assert_eq!(py_sym.name, "Worker.process");
+        assert_eq!(py_sym.neighborhood.callers.len(), 1);
+        assert_eq!(
+            py_sym.neighborhood.callers[0].fqsn,
+            "rust:core::MyStruct::run"
+        );
+
+        assert_eq!(graph.search_index.len(), 2);
+        assert!(!graph.search_index.iter().any(|s| s.name == "auto_fn"));
+        assert!(!graph.search_index.iter().any(|s| s.name == "caller"));
+
+        db.shutdown().await.unwrap();
     }
 }

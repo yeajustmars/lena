@@ -9,19 +9,21 @@ repository.workspace = true
 
 exclude = ["tests/fixtures/*", ".lena/*", "dist/*"]
 
-[dependencies]
-lena-core = { path = "../lena-core", version = "0.1.0" }
-lena-protocol = { path = "../lena-protocol", version = "0.1.0" }
+[features]
+default = []
+remote = ["lena-core/remote"]
 
-# TODO: decide if all deps should be in workspace cargo.toml or not
+[dependencies]
+lena-core = { path = "../lena-core", version = "0.1.0",  default-features = false }
+lena-protocol = { path = "../lena-protocol", version = "0.1.0" }
 
 anyhow.workspace = true
 clap.workspace = true
-clap_complete = "4.5"
+clap_complete.workspace = true
 dirs.workspace = true
-indicatif = "0.17"
+indicatif.workspace = true
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "io-util", "fs"] }
-minijinja = "2.0"
+minijinja.workspace = true
 comfy-table.workspace = true
 regex.workspace = true
 serde_json.workspace = true

@@ -45,13 +45,10 @@ impl IndexingReport {
     }
 
     pub fn record_diagnostic(&mut self, diag: Diagnostic) {
-        if let Some(summary) = self.adapter_summaries.get_mut(&diag.adapter) {
-            summary.diagnostic_count += 1;
-        } else {
-            let mut summary = AdapterSummary::default();
-            summary.diagnostic_count = 1;
-            self.adapter_summaries.insert(diag.adapter.clone(), summary);
-        }
+        self.adapter_summaries
+            .entry(diag.adapter.clone())
+            .or_default()
+            .diagnostic_count += 1;
         self.diagnostics.push(diag);
     }
 

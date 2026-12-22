@@ -3,8 +3,6 @@
 #![deny(warnings)]
 #![warn(clippy::all, clippy::pedantic)]
 
-use anyhow::Result;
-use clap::Parser;
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -12,6 +10,9 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
 };
+
+use anyhow::Result;
+use clap::Parser;
 use tree_sitter::{Language, Parser as TsParser, Query, QueryCursor, StreamingIterator};
 
 use lena_protocol::schema::{
@@ -289,6 +290,33 @@ fn escape_string(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
+fn find_enclosing_container(
+    node: tree_sitter::Node<'_>,
+    source_code: &str,
+) -> Result<Option<String>, std::str::Utf8Error> {
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        if matches!(
+            ancestor.kind(),
+            "class_definition" | "class_declaration" | "class"
+        ) {
+            for i in 0..ancestor.child_count() {
+                if let Some(child) = ancestor.child(i)
+                    && matches!(
+                        child.kind(),
+                        "identifier" | "type_identifier" | "constant" | "name"
+                    )
+                {
+                    return Ok(Some(child.utf8_text(source_code.as_bytes())?.to_string()));
+                }
+            }
+            break;
+        }
+        current = ancestor.parent();
+    }
+    Ok(None)
+}
+
 /// Discovers symbols within the parsed AST and populates the global symbol table.
 ///
 /// This performs an initial pass over the syntax tree using the provided Tree-sitter query
@@ -331,29 +359,7 @@ pub fn discover_symbols(
                 };
 
                 // Check if this symbol is inside a container (class/struct)
-                let mut container = None;
-                let mut current = capture.node.parent();
-                while let Some(node) = current {
-                    if node.kind() == "class_definition"
-                        || node.kind() == "class_declaration"
-                        || node.kind() == "class"
-                    {
-                        for i in 0..node.child_count() {
-                            if let Some(child) = node.child(i)
-                                && (child.kind() == "identifier"
-                                    || child.kind() == "type_identifier"
-                                    || child.kind() == "constant"
-                                    || child.kind() == "name")
-                            {
-                                container =
-                                    Some(child.utf8_text(source_code.as_bytes())?.to_string());
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    current = node.parent();
-                }
+                let container = find_enclosing_container(capture.node, source_code)?;
 
                 let fqsn = if let Some(c) = container {
                     format!("{lang_tag}:{logical_module}::{c}::{name}")
@@ -370,6 +376,90 @@ pub fn discover_symbols(
         }
     }
     Ok(())
+}
+
+struct EmitContext<'a> {
+    file_path: &'a str,
+    logical_module: &'a str,
+    lang_tag: &'a str,
+    table: &'a SymbolTable,
+}
+
+fn emit_call_facts(
+    ctx: &EmitContext<'_>,
+    symbols: &[(usize, usize, String)],
+    calls: &[(usize, String)],
+    facts: &mut Vec<String>,
+) {
+    let mut emitted_externals = std::collections::HashSet::new();
+
+    for (call_start, target_name) in calls {
+        let mut enclosing_fqsn = None;
+        let mut min_size = usize::MAX;
+
+        for (sym_start, sym_end, fqsn) in symbols {
+            if *sym_start <= *call_start && *call_start <= *sym_end {
+                let size = *sym_end - *sym_start;
+                if size < min_size {
+                    min_size = size;
+                    enclosing_fqsn = Some(fqsn.as_str());
+                }
+            }
+        }
+
+        if let Some(caller_fqsn) = enclosing_fqsn {
+            let caller_id = hash_id(caller_fqsn);
+
+            let (target_fqsn, is_external) =
+                if let Some(candidates) = ctx.table.global_symbols.get(target_name) {
+                    if candidates.len() == 1 {
+                        (candidates[0].clone(), false)
+                    } else {
+                        (
+                            format!("{}:{}::{target_name}", ctx.lang_tag, ctx.logical_module),
+                            false,
+                        )
+                    }
+                } else {
+                    // Not found in this workspace, assume external
+                    (format!("{}:external::{target_name}", ctx.lang_tag), true)
+                };
+
+            let call_site_fqsn = format!("call:{caller_fqsn}->{target_fqsn}");
+            let call_site_id = hash_id(&call_site_fqsn);
+            let target_id = hash_id(&target_fqsn);
+
+            let call_fact = format!(
+                "[[:db/add {call_site_id} {ATTR_ENTITY_TYPE} {TYPE_CALL_SITE}] [:db/add {call_site_id} {ATTR_SYMBOL_FQSN} \"{}\"] [:db/add {call_site_id} {ATTR_CALL_CALLER} {caller_id}] [:db/add {call_site_id} {ATTR_CALL_CALLEE} {target_id}] [:db/add {call_site_id} {ATTR_LOC_FILE} \"{}\"]]",
+                escape_string(&call_site_fqsn),
+                escape_string(ctx.file_path)
+            );
+            facts.push(call_fact);
+
+            if is_external && emitted_externals.insert(target_id) {
+                let mut atomic_target = target_name.as_str();
+                if let Some(idx) = atomic_target.rfind('/') {
+                    atomic_target = &atomic_target[idx + 1..];
+                }
+                if let Some(idx) = atomic_target.rfind("::") {
+                    atomic_target = &atomic_target[idx + 2..];
+                }
+                if let Some(idx) = atomic_target.rfind('.') {
+                    atomic_target = &atomic_target[idx + 1..];
+                }
+                let atomic_target =
+                    atomic_target.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+                if !atomic_target.is_empty() {
+                    let stub_fact = format!(
+                        "[[:db/add {target_id} {ATTR_SYMBOL_FQSN} \"{}\"] [:db/add {target_id} {ATTR_SYMBOL_NAME} \"{}\"] [:db/add {target_id} {ATTR_SYMBOL_EXTERNAL} true]]",
+                        escape_string(&target_fqsn),
+                        escape_string(atomic_target)
+                    );
+                    facts.push(stub_fact);
+                }
+            }
+        }
+    }
 }
 
 /// Emits ND-EDN facts for the symbols and call sites discovered in the parsed file.
@@ -412,8 +502,6 @@ pub fn emit_facts(
         escape_string(file_path)
     ));
 
-    let mut emitted_externals = std::collections::HashSet::new();
-
     while let Some(m) = matches.next() {
         for capture in m.captures() {
             let capture_name = &capture_names[capture.index as usize];
@@ -437,29 +525,7 @@ pub fn emit_facts(
                     }
                 };
 
-                let mut container = None;
-                let mut current = capture.node.parent();
-                while let Some(node) = current {
-                    if node.kind() == "class_definition"
-                        || node.kind() == "class_declaration"
-                        || node.kind() == "class"
-                    {
-                        for i in 0..node.child_count() {
-                            if let Some(child) = node.child(i)
-                                && (child.kind() == "identifier"
-                                    || child.kind() == "type_identifier"
-                                    || child.kind() == "constant"
-                                    || child.kind() == "name")
-                            {
-                                container =
-                                    Some(child.utf8_text(source_code.as_bytes())?.to_string());
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    current = node.parent();
-                }
+                let container = find_enclosing_container(capture.node, source_code)?;
 
                 let fqsn = if let Some(ref c) = container {
                     format!("{lang_tag}:{logical_module}::{c}::{name}")
@@ -501,70 +567,13 @@ pub fn emit_facts(
         }
     }
 
-    for (call_start, callee_name) in calls {
-        let mut enclosing_fqsn = None;
-        let mut min_size = usize::MAX;
-
-        for (sym_start, sym_end, fqsn) in &symbols {
-            if *sym_start <= call_start && call_start <= *sym_end {
-                let size = sym_end - sym_start;
-                if size < min_size {
-                    min_size = size;
-                    enclosing_fqsn = Some(fqsn.clone());
-                }
-            }
-        }
-
-        if let Some(caller_fqsn) = enclosing_fqsn {
-            let caller_id = hash_id(&caller_fqsn);
-
-            let (callee_fqsn, is_external) =
-                if let Some(candidates) = table.global_symbols.get(&callee_name) {
-                    if candidates.len() == 1 {
-                        (candidates[0].clone(), false)
-                    } else {
-                        (format!("{lang_tag}:{logical_module}::{callee_name}"), false)
-                    }
-                } else {
-                    // Not found in this workspace, assume external
-                    (format!("{lang_tag}:external::{callee_name}"), true)
-                };
-
-            let call_site_fqsn = format!("call:{caller_fqsn}->{callee_fqsn}");
-            let call_site_id = hash_id(&call_site_fqsn);
-            let callee_id = hash_id(&callee_fqsn);
-
-            let call_fact = format!(
-                "[[:db/add {call_site_id} {ATTR_ENTITY_TYPE} {TYPE_CALL_SITE}] [:db/add {call_site_id} {ATTR_SYMBOL_FQSN} \"{}\"] [:db/add {call_site_id} {ATTR_CALL_CALLER} {caller_id}] [:db/add {call_site_id} {ATTR_CALL_CALLEE} {callee_id}] [:db/add {call_site_id} {ATTR_LOC_FILE} \"{}\"]]",
-                escape_string(&call_site_fqsn),
-                escape_string(file_path)
-            );
-            facts.push(call_fact);
-
-            if is_external && emitted_externals.insert(callee_id) {
-                let mut atomic_callee = callee_name.as_str();
-                if let Some(idx) = atomic_callee.rfind('/') {
-                    atomic_callee = &atomic_callee[idx + 1..];
-                }
-                if let Some(idx) = atomic_callee.rfind("::") {
-                    atomic_callee = &atomic_callee[idx + 2..];
-                }
-                if let Some(idx) = atomic_callee.rfind('.') {
-                    atomic_callee = &atomic_callee[idx + 1..];
-                }
-                let atomic_callee =
-                    atomic_callee.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-                if !atomic_callee.is_empty() {
-                    let stub_fact = format!(
-                        "[[:db/add {callee_id} {ATTR_SYMBOL_FQSN} \"{}\"] [:db/add {callee_id} {ATTR_SYMBOL_NAME} \"{}\"] [:db/add {callee_id} {ATTR_SYMBOL_EXTERNAL} true]]",
-                        escape_string(&callee_fqsn),
-                        escape_string(atomic_callee)
-                    );
-                    facts.push(stub_fact);
-                }
-            }
-        }
-    }
+    let ctx = EmitContext {
+        file_path,
+        logical_module,
+        lang_tag,
+        table,
+    };
+    emit_call_facts(&ctx, &symbols, &calls, &mut facts);
 
     facts.sort();
     facts.dedup();

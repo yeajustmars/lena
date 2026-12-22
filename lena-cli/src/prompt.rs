@@ -24,21 +24,15 @@ pub async fn run(
         "xml" => ExportFormat::Xml,
         "template" => {
             let Some(path) = template_path else {
-                eprintln!("Error: --template path is required when format is 'template'");
-                return Ok(());
+                anyhow::bail!("--template path is required when format is 'template'");
             };
             let tpl_str = std::fs::read_to_string(path)?;
             ExportFormat::Template(tpl_str)
         }
-        _ => {
-            eprintln!("Invalid format. Use 'xml', 'md', or 'template'.");
-            return Ok(());
-        }
+        _ => anyhow::bail!("Invalid format. Use 'xml', 'md', or 'template'."),
     };
 
-    match export_prompt(db, fqsn, export_format, &config).await {
-        Ok(output) => println!("{output}"),
-        Err(e) => eprintln!("Failed to export prompt: {e}"),
-    }
+    let output = export_prompt(db, fqsn, export_format, &config).await?;
+    println!("{output}");
     Ok(())
 }
