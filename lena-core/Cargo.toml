@@ -23,7 +23,7 @@ remote = [
 [dependencies]
 
 # -------- Internal --------
-lena-protocol = { path = "../lena-protocol", version = "0.1.0" }
+lena-protocol.workspace = true
 
 # -------- External/Universal --------
 anyhow.workspace = true

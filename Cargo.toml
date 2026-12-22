@@ -22,7 +22,7 @@ authors = ["yeajustmars"]
 
 # -------- Internal --------
 lena-protocol = { path = "lena-protocol", version = "0.1.11" }
-lena-core = { path = "lena-core", version = "0.1.11" }
+lena-core = { path = "lena-core", version = "0.1.11", default-features = false }
 
 # -------- External/Universal --------
 ahash = "0.8.12"

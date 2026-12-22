@@ -14,8 +14,8 @@ default = []
 remote = ["lena-core/remote"]
 
 [dependencies]
-lena-core = { path = "../lena-core", version = "0.1.0",  default-features = false }
-lena-protocol = { path = "../lena-protocol", version = "0.1.0" }
+lena-core.workspace = true
+lena-protocol.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
