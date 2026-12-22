@@ -14,7 +14,7 @@ members = [
 
 [workspace.package]
 description = "A code-to-graph Swiss Army knife for code snapshots, interactive docs, call traces, and LLM context."
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://github.com/yeajustmars/lena"
 license = "MIT OR Apache-2.0"
 edition = "2024"
@@ -24,8 +24,8 @@ rust-version = "1.90.0"
 [workspace.dependencies]
 
 # -------- Internal --------
-lena-protocol = { path = "lena-protocol", version = "0.2.0" }
-lena-core = { path = "lena-core", version = "0.2.0", default-features = false }
+lena-protocol = { path = "lena-protocol", version = "0.2.1" }
+lena-core = { path = "lena-core", version = "0.2.1", default-features = false }
 
 # -------- External/Universal --------
 ahash = "0.8.12"
