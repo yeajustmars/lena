@@ -1,3 +1,5 @@
+# lena-adapter-clojure/Cargo.toml
+
 [package]
 name = "lena-adapter-clojure"
 description = "Official Clojure adapter for Leña"
@@ -6,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 
 exclude = ["tests/fixtures/*", ".lena/*", "dist/*"]
 

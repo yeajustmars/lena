@@ -1,3 +1,5 @@
+# Leña/Cargo.toml (root workspace)
+
 [workspace]
 resolver = "2"
 members = [
@@ -17,6 +19,7 @@ repository = "https://github.com/yeajustmars/lena"
 license = "MIT OR Apache-2.0"
 edition = "2024"
 authors = ["yeajustmars"]
+rust-version = "1.90.0"
 
 [workspace.dependencies]
 
@@ -41,13 +44,6 @@ mesodb-edn-macros = "0.4"
 minijinja = "2.0"
 ordered-float = "5.3.0"
 parquet = { version = "58.2.0", default-features = false }
-ra_ap_hir = "0.0.358"
-ra_ap_ide = "0.0.358"
-ra_ap_ide_db = "0.0.358"
-ra_ap_paths = "0.0.358"
-ra_ap_project_model = "0.0.358"
-ra_ap_syntax = "0.0.358"
-ra_ap_vfs = "0.0.358"
 regex = "1.10"
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde_json = "1.0.149"
@@ -67,6 +63,16 @@ tonic = "0.14.6"
 futures = "0.3"
 mesodb-server = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+# -------- External/Rust Adapter --------
+# These crates require Rust 1.99.1+, and are only used in the lena-adapter-rust crate
+ra_ap_hir = "0.0.358"
+ra_ap_ide = "0.0.358"
+ra_ap_ide_db = "0.0.358"
+ra_ap_paths = "0.0.358"
+ra_ap_project_model = "0.0.358"
+ra_ap_syntax = "0.0.358"
+ra_ap_vfs = "0.0.358"
 
 # ==============================================================================
 # DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)

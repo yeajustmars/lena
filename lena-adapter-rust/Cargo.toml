@@ -1,3 +1,5 @@
+# lena-adapter-rust/Cargo.toml
+
 [package]
 name = "lena-adapter-rust"
 description = "Official Rust adapter for Leña"
@@ -6,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version = "1.99.1"
 
 exclude = ["tests/fixtures/*", ".lena/*", "dist/*"]
 
