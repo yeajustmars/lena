@@ -64,16 +64,6 @@ futures = "0.3"
 mesodb-server = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
-# -------- External/Rust Adapter --------
-# These crates require Rust 1.99.1+, and are only used in the lena-adapter-rust crate
-ra_ap_hir = "0.0.358"
-ra_ap_ide = "0.0.358"
-ra_ap_ide_db = "0.0.358"
-ra_ap_paths = "0.0.358"
-ra_ap_project_model = "0.0.358"
-ra_ap_syntax = "0.0.358"
-ra_ap_vfs = "0.0.358"
-
 # ==============================================================================
 # DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)
 # ==============================================================================
