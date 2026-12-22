@@ -1,6 +1,6 @@
 [package]
 name = "lena-bench"
-description.workspace = true
+description = "Benchmark suite for Leña"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

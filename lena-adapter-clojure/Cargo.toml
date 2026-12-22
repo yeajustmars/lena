@@ -1,6 +1,6 @@
 [package]
 name = "lena-adapter-clojure"
-description.workspace = true
+description = "Official Clojure adapter for Leña"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

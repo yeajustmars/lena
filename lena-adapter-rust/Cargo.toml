@@ -1,6 +1,6 @@
 [package]
 name = "lena-adapter-rust"
-description.workspace = true
+description = "Official Rust adapter for Leña"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

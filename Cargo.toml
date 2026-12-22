@@ -11,10 +11,10 @@ members = [
 ]
 
 [workspace.package]
-description = "A code-to-graph Swiss Army knife for interactive docs, call traces, and LLM context."
+description = "A code-to-graph Swiss Army knife for code snapshots, interactive docs, call traces, and LLM context."
 version = "0.1.11"
 repository = "https://github.com/yeajustmars/lena"
-license = "AGPL-3.0-only"
+license = "MIT OR Apache-2.0"
 edition = "2024"
 authors = ["yeajustmars"]
 
@@ -36,8 +36,8 @@ criterion = { version = "0.5.1", features = ["async_tokio"] }
 dirs = "5.0"
 indicatif = "0.17"
 libloading = "0.8.0"
-mesodb-core = "0.3.3"
-mesodb-edn-macros = "0.3.3"
+mesodb-core = "0.4"
+mesodb-edn-macros = "0.4"
 minijinja = "2.0"
 ordered-float = "5.3.0"
 parquet = { version = "58.2.0", default-features = false }
@@ -65,6 +65,7 @@ which = "8.0.6"
 arrow-flight = "58.2.0"
 tonic = "0.14.6"
 futures = "0.3"
+mesodb-server = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # ==============================================================================

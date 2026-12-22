@@ -1,6 +1,6 @@
 [package]
 name = "lena-protocol"
-description.workspace = true
+description = "Leña UIR protocol"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

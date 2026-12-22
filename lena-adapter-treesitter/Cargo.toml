@@ -1,6 +1,6 @@
 [package]
 name = "lena-adapter-treesitter"
-description.workspace = true
+description = "Official Tree Sitter adapter for Leña"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

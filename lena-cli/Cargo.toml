@@ -1,6 +1,6 @@
 [package]
 name = "lena" # Explicit binary name
-description.workspace = true
+description = "Leña CLI"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

@@ -2207,9 +2207,9 @@ dependencies = [
 
 [[package]]
 name = "mesodb-core"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791f2c5af683c3924fedbbc7297b5e687a87dd9505473359ba169e4020f40295"
+checksum = "47bdeb71fefb694f4e0f8540bff2552a0135fa9119e3068c55a4260f6900e842"
 dependencies = [
  "ahash",
  "arrow",
@@ -2234,9 +2234,9 @@ dependencies = [
 
 [[package]]
 name = "mesodb-server"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9269b0735fefb6f8a8443959647d4625daed9af467514a537e1fed64ea23acc6"
+checksum = "ef5d09ed8731170cf5d4611f88c1293683d94d49d2afe9ff5a88aa5f03e8b5ea"
 dependencies = [
  "arrow",
  "arrow-flight",
