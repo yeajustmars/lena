@@ -44,6 +44,7 @@ mesodb-edn-macros = "0.4"
 minijinja = "2.0"
 ordered-float = "5.3.0"
 parquet = { version = "58.2.0", default-features = false }
+rayon = "1.10"
 regex = "1.10"
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde_json = "1.0.149"
