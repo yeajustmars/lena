@@ -31,6 +31,8 @@ pub enum ExporterError {
     Parse(String),
     #[error("Template rendering error: {0}")]
     Template(String),
+    #[error("Invalid snapshot filter pattern: {0}")]
+    InvalidFilter(String),
 }
 
 #[derive(Debug, Clone)]
@@ -513,10 +515,371 @@ pub async fn export_prompt(
     }
 }
 
-/// Exports an entire directory into a formatted string (Markdown or XML).
+const DEFAULT_SNAPSHOT_IGNORES: &[&str] = &[
+    "target",
+    ".git",
+    ".lena",
+    "Cargo.lock",
+    "docs",
+    "node_modules",
+];
+
+/// Fine-grained Unix glob and regular-expression filter rules for `lena snapshot`.
+///
+/// Precedence:
+/// 1. **Excludes win:** Any path matching `exclude_files` (`-x`) or `exclude_patterns` (`-X`) is
+///    always omitted.
+/// 2. **Includes form a union whitelist:** When at least one `include_files` (`-i`) or
+///    `include_patterns` (`-I`) rule is supplied, a non-excluded file is included if and only if
+///    it matches at least one include rule.
+/// 3. **Default ignores:** Standard workspace artifacts (`target`, `.git`, `.lena`, `Cargo.lock`,
+///    `docs`, `node_modules`) are skipped unless explicitly referenced by an include rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotFilterOptions {
+    /// Standard Unix file/path globs to include (`-i, --include-file`).
+    pub include_files: Vec<String>,
+    /// Regular expressions matched against normalized relative paths to include (`-I, --include-pattern`).
+    pub include_patterns: Vec<String>,
+    /// Standard Unix file/path globs to exclude (`-x, --exclude-file`).
+    pub exclude_files: Vec<String>,
+    /// Regular expressions matched against normalized relative paths to exclude (`-X, --exclude-pattern`).
+    pub exclude_patterns: Vec<String>,
+}
+
+#[derive(Debug)]
+struct CompiledGlob {
+    exact_re: Regex,
+    subtree_re: Option<Regex>,
+    is_path_glob: bool,
+    dir_only: bool,
+}
+
+impl CompiledGlob {
+    fn compile(raw: &str, is_exclude: bool) -> Result<Self, ExporterError> {
+        if raw.is_empty() {
+            return Err(ExporterError::InvalidFilter(
+                "glob pattern cannot be empty".to_string(),
+            ));
+        }
+
+        let mut pat = raw;
+        while let Some(rest) = pat.strip_prefix("./") {
+            pat = rest;
+        }
+
+        let dir_only = pat.ends_with('/');
+        let core = pat.trim_end_matches('/');
+        if core.is_empty() {
+            return Err(ExporterError::InvalidFilter(format!(
+                "invalid glob pattern '{raw}'"
+            )));
+        }
+
+        let is_path_glob = core.contains('/');
+        let body = glob_body_to_regex(core)?;
+        let exact_re = Regex::new(&format!("^{body}$"))
+            .map_err(|e| ExporterError::InvalidFilter(format!("invalid glob '{raw}': {e}")))?;
+
+        let has_wildcards = core.contains(['*', '?', '[', '{']);
+        let subtree_re =
+            if is_path_glob && (dir_only || (is_exclude && !has_wildcards)) {
+                Some(Regex::new(&format!("^{body}/.*$")).map_err(|e| {
+                    ExporterError::InvalidFilter(format!("invalid glob '{raw}': {e}"))
+                })?)
+            } else {
+                None
+            };
+
+        Ok(Self {
+            exact_re,
+            subtree_re,
+            is_path_glob,
+            dir_only,
+        })
+    }
+
+    fn matches_exclude_dir(&self, dir_rel_path: &str, dir_name: &str) -> bool {
+        if self.is_path_glob {
+            self.exact_re.is_match(dir_rel_path)
+                || self
+                    .subtree_re
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(dir_rel_path))
+        } else {
+            self.exact_re.is_match(dir_name)
+        }
+    }
+
+    fn matches_exclude_file(&self, rel_path: &str, file_name: &str) -> bool {
+        if self.is_path_glob {
+            if self
+                .subtree_re
+                .as_ref()
+                .is_some_and(|re| re.is_match(rel_path))
+            {
+                return true;
+            }
+            !self.dir_only && self.exact_re.is_match(rel_path)
+        } else if self.dir_only {
+            parent_dir_segments(rel_path).any(|seg| self.exact_re.is_match(seg))
+        } else {
+            self.exact_re.is_match(file_name)
+                || parent_dir_segments(rel_path).any(|seg| self.exact_re.is_match(seg))
+        }
+    }
+
+    fn matches_include_file(&self, rel_path: &str, file_name: &str) -> bool {
+        if self.is_path_glob {
+            if self.dir_only {
+                self.subtree_re
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(rel_path))
+            } else {
+                self.exact_re.is_match(rel_path)
+            }
+        } else if self.dir_only {
+            parent_dir_segments(rel_path).any(|seg| self.exact_re.is_match(seg))
+        } else {
+            self.exact_re.is_match(file_name)
+        }
+    }
+}
+
+fn parent_dir_segments(rel_path: &str) -> impl Iterator<Item = &str> {
+    let parent_part = rel_path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    parent_part.split('/').filter(|s| !s.is_empty())
+}
+
+/// Translates a Unix glob body (`*`, `**`, `**/`, `?`, `[abc]`, `[!a-z]`, `{a,b}`, `\x`) into an
+/// unanchored regular expression fragment.
+pub fn glob_to_regex(glob: &str) -> Result<Regex, ExporterError> {
+    let body = glob_body_to_regex(glob)?;
+    Regex::new(&format!("^{body}$"))
+        .map_err(|e| ExporterError::InvalidFilter(format!("invalid glob '{glob}': {e}")))
+}
+
+fn glob_body_to_regex(pattern: &str) -> Result<String, ExporterError> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len * 2);
+    let mut brace_depth = 0usize;
+
+    while i < len {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < len {
+                    out.push_str(&regex::escape(&chars[i + 1].to_string()));
+                    i += 2;
+                } else {
+                    out.push_str("\\\\");
+                    i += 1;
+                }
+            }
+            '*' => {
+                if i + 1 < len && chars[i + 1] == '*' {
+                    if i + 2 < len && chars[i + 2] == '/' {
+                        out.push_str("(?:[^/]+/)*");
+                        i += 3;
+                    } else {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                let start = i;
+                i += 1;
+                let mut class_buf = String::from("[");
+                if i < len && (chars[i] == '!' || chars[i] == '^') {
+                    class_buf.push('^');
+                    i += 1;
+                }
+                if i < len && chars[i] == ']' {
+                    class_buf.push_str("\\]");
+                    i += 1;
+                }
+                let mut closed = false;
+                while i < len {
+                    if chars[i] == '\\' && i + 1 < len {
+                        class_buf.push('\\');
+                        class_buf.push(chars[i + 1]);
+                        i += 2;
+                    } else if chars[i] == ']' {
+                        class_buf.push(']');
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        class_buf.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(ExporterError::InvalidFilter(format!(
+                        "unclosed character class '[' in glob '{pattern}' at byte {start}"
+                    )));
+                }
+                out.push_str(&class_buf);
+            }
+            '{' => {
+                brace_depth += 1;
+                out.push_str("(?:");
+                i += 1;
+            }
+            '}' if brace_depth > 0 => {
+                brace_depth -= 1;
+                out.push(')');
+                i += 1;
+            }
+            ',' if brace_depth > 0 => {
+                out.push('|');
+                i += 1;
+            }
+            ch => {
+                out.push_str(&regex::escape(&ch.to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    if brace_depth != 0 {
+        return Err(ExporterError::InvalidFilter(format!(
+            "unclosed brace '{{' in glob '{pattern}'"
+        )));
+    }
+
+    Ok(out)
+}
+
+struct CompiledSnapshotFilters {
+    include_globs: Vec<CompiledGlob>,
+    include_regexes: Vec<Regex>,
+    exclude_globs: Vec<CompiledGlob>,
+    exclude_regexes: Vec<Regex>,
+    active_default_ignores: HashSet<&'static str>,
+}
+
+impl CompiledSnapshotFilters {
+    fn compile(opts: &SnapshotFilterOptions) -> Result<Self, ExporterError> {
+        let mut include_globs = Vec::with_capacity(opts.include_files.len());
+        for g in &opts.include_files {
+            include_globs.push(CompiledGlob::compile(g, false)?);
+        }
+
+        let mut include_regexes = Vec::with_capacity(opts.include_patterns.len());
+        for p in &opts.include_patterns {
+            include_regexes.push(Regex::new(p).map_err(|e| {
+                ExporterError::InvalidFilter(format!("invalid include regex '{p}': {e}"))
+            })?);
+        }
+
+        let mut exclude_globs = Vec::with_capacity(opts.exclude_files.len());
+        for g in &opts.exclude_files {
+            exclude_globs.push(CompiledGlob::compile(g, true)?);
+        }
+
+        let mut exclude_regexes = Vec::with_capacity(opts.exclude_patterns.len());
+        for p in &opts.exclude_patterns {
+            exclude_regexes.push(Regex::new(p).map_err(|e| {
+                ExporterError::InvalidFilter(format!("invalid exclude regex '{p}': {e}"))
+            })?);
+        }
+
+        // Lift any default ignore entry that the caller explicitly mentioned in an include flag
+        let mut active_default_ignores: HashSet<&'static str> =
+            DEFAULT_SNAPSHOT_IGNORES.iter().copied().collect();
+        for raw_inc in opts
+            .include_files
+            .iter()
+            .chain(opts.include_patterns.iter())
+        {
+            active_default_ignores.retain(|&ignored| {
+                if raw_inc.contains(ignored) {
+                    return false;
+                }
+                if ignored == "Cargo.lock" && raw_inc.contains(".lock") {
+                    return false;
+                }
+                true
+            });
+        }
+
+        Ok(Self {
+            include_globs,
+            include_regexes,
+            exclude_globs,
+            exclude_regexes,
+            active_default_ignores,
+        })
+    }
+
+    fn has_includes(&self) -> bool {
+        !self.include_globs.is_empty() || !self.include_regexes.is_empty()
+    }
+
+    fn should_skip_dir(&self, dir_rel_path: &str, dir_name: &str) -> bool {
+        if self.active_default_ignores.contains(dir_name) {
+            return true;
+        }
+        self.exclude_globs
+            .iter()
+            .any(|g| g.matches_exclude_dir(dir_rel_path, dir_name))
+    }
+
+    fn should_include_file(&self, rel_path: &str, file_name: &str) -> bool {
+        if self.active_default_ignores.contains(file_name) {
+            return false;
+        }
+        if self
+            .exclude_globs
+            .iter()
+            .any(|g| g.matches_exclude_file(rel_path, file_name))
+            || self.exclude_regexes.iter().any(|re| re.is_match(rel_path))
+        {
+            return false;
+        }
+
+        if !self.has_includes() {
+            return true;
+        }
+
+        self.include_globs
+            .iter()
+            .any(|g| g.matches_include_file(rel_path, file_name))
+            || self.include_regexes.iter().any(|re| re.is_match(rel_path))
+    }
+}
+
+/// Exports an entire directory into a formatted string (Markdown or XML) with default ignore rules.
 pub fn export_directory(dir: &Path, format: ExportFormat) -> Result<String, ExporterError> {
+    export_directory_with_options(dir, format, &SnapshotFilterOptions::default())
+}
+
+/// Exports a directory (or single file) into a formatted string (Markdown or XML) applying
+/// fine-grained Unix glob and regex include/exclude filters.
+pub fn export_directory_with_options(
+    dir: &Path,
+    format: ExportFormat,
+    filters: &SnapshotFilterOptions,
+) -> Result<String, ExporterError> {
+    if matches!(format, ExportFormat::Template(_)) {
+        return Err(ExporterError::Template(
+            "Templates not supported for directory exports".into(),
+        ));
+    }
+
+    let compiled = CompiledSnapshotFilters::compile(filters)?;
     let mut files = Vec::new();
-    collect_files(dir, &mut files).map_err(|e| ExporterError::Parse(e.to_string()))?;
+    collect_files_filtered(dir, dir, &compiled, &mut files)
+        .map_err(|e| ExporterError::Parse(e.to_string()))?;
     files.sort();
 
     let mut out = String::new();
@@ -542,40 +905,58 @@ pub fn export_directory(dir: &Path, format: ExportFormat) -> Result<String, Expo
                 }
             }
         }
-        ExportFormat::Template(_) => {
-            return Err(ExporterError::Template(
-                "Templates not supported for directory exports".into(),
-            ));
-        }
+        ExportFormat::Template(_) => unreachable!(),
     }
 
     Ok(out.trim_end().to_string())
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        if dir.is_file() {
-            files.push(dir.to_path_buf());
+fn snapshot_rel_path(root: &Path, candidate: &Path) -> String {
+    if root == candidate {
+        return candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+    }
+    lena_protocol::manifest::normalize_rel_path(root, candidate)
+}
+
+fn collect_files_filtered(
+    root: &Path,
+    current: &Path,
+    filters: &CompiledSnapshotFilters,
+    files: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    if !current.is_dir() {
+        if current.is_file() {
+            let file_name = current
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let rel_path = snapshot_rel_path(root, current);
+            if filters.should_include_file(&rel_path, file_name) {
+                files.push(current.to_path_buf());
+            }
         }
         return Ok(());
     }
 
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
-
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && matches!(
-                name,
-                "target" | ".git" | ".lena" | "Cargo.lock" | "docs" | "node_modules"
-            )
-        {
-            continue;
-        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let rel_path = snapshot_rel_path(root, &path);
 
         if path.is_dir() {
-            collect_files(&path, files)?;
-        } else {
+            if filters.should_skip_dir(&rel_path, name) {
+                continue;
+            }
+            collect_files_filtered(root, &path, filters, files)?;
+        } else if filters.should_include_file(&rel_path, name) {
             files.push(path);
         }
     }
@@ -953,5 +1334,98 @@ mod tests {
         assert!(!tight.contains("### `leaf`"));
 
         db.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_glob_to_regex_features_and_error_handling() {
+        let star = glob_to_regex("*.{rs,toml}").unwrap();
+        assert!(star.is_match("Cargo.toml"));
+        assert!(star.is_match("lib.rs"));
+        assert!(!star.is_match("src/lib.rs"));
+        assert!(!star.is_match("lib_rs"));
+
+        let globstar = glob_to_regex("src/**/test_?.rs").unwrap();
+        assert!(globstar.is_match("src/test_1.rs"));
+        assert!(globstar.is_match("src/a/b/test_x.rs"));
+        assert!(!globstar.is_match("src/test_12.rs"));
+
+        let neg_class = glob_to_regex("[!._]*.py").unwrap();
+        assert!(neg_class.is_match("worker.py"));
+        assert!(!neg_class.is_match("_private.py"));
+        assert!(!neg_class.is_match(".hidden.py"));
+
+        assert!(matches!(
+            glob_to_regex("[unclosed"),
+            Err(ExporterError::InvalidFilter(_))
+        ));
+        assert!(matches!(
+            glob_to_regex("{a,b"),
+            Err(ExporterError::InvalidFilter(_))
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_filter_include_exclude_globs_regexes_and_precedence() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::create_dir_all(root.join("benches")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(root.join("Cargo.lock"), "# lockfile\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn lib_fn() {}\n").unwrap();
+        fs::write(root.join("src/lib_test.rs"), "fn test_it() {}\n").unwrap();
+        fs::write(root.join("src/sub/mod.rs"), "pub mod inner;\n").unwrap();
+        fs::write(root.join("benches/bench.rs"), "fn bench_it() {}\n").unwrap();
+        fs::write(root.join("target/debug/gen.rs"), "fn ignored_target() {}\n").unwrap();
+        fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        // 1. Default behavior skips Cargo.lock, target/, and docs/
+        let default_xml = export_directory(root, ExportFormat::Xml).unwrap();
+        assert!(default_xml.contains("Cargo.toml"));
+        assert!(default_xml.contains("lib_fn"));
+        assert!(default_xml.contains("bench_it"));
+        assert!(!default_xml.contains("lockfile"));
+        assert!(!default_xml.contains("ignored_target"));
+        assert!(!default_xml.contains("# Guide"));
+
+        // 2. Include glob (`-i`) + exclude glob (`-x`) + exclude regex (`-X`) — excludes win,
+        //    and `target/` stays pruned automatically
+        let filtered = export_directory_with_options(
+            root,
+            ExportFormat::Xml,
+            &SnapshotFilterOptions {
+                include_files: vec!["*.{rs,toml}".to_string()],
+                include_patterns: vec![],
+                exclude_files: vec!["*_test.rs".to_string(), "benches/".to_string()],
+                exclude_patterns: vec![r"^src/sub/".to_string()],
+            },
+        )
+        .unwrap();
+        assert!(filtered.contains("Cargo.toml"));
+        assert!(filtered.contains("lib_fn"));
+        assert!(!filtered.contains("test_it"));
+        assert!(!filtered.contains("bench_it"));
+        assert!(!filtered.contains("pub mod inner;"));
+        assert!(!filtered.contains("ignored_target"));
+
+        // 3. Explicit include overrides default ignores (`Cargo.lock` and `docs/`)
+        let explicit_override = export_directory_with_options(
+            root,
+            ExportFormat::Markdown,
+            &SnapshotFilterOptions {
+                include_files: vec!["Cargo.lock".to_string(), "docs/".to_string()],
+                include_patterns: vec![r"^src/sub/mod\.rs$".to_string()],
+                exclude_files: vec![],
+                exclude_patterns: vec![],
+            },
+        )
+        .unwrap();
+        assert!(explicit_override.contains("# lockfile"));
+        assert!(explicit_override.contains("# Guide"));
+        assert!(explicit_override.contains("pub mod inner;"));
+        assert!(!explicit_override.contains("lib_fn"));
     }
 }
