@@ -31,5 +31,7 @@ ra_ap_paths = "0.0.358"
 ra_ap_project_model = "0.0.358"
 ra_ap_syntax = "0.0.358"
 ra_ap_vfs = "0.0.358"
+# Workarounds for upstream breakage on unlocked `cargo install` with ra_ap_* 0.0.358
+salsa = "=0.28.5"
 # Pin to match ra_ap_* 0.0.358's `unicode-ident = "=1.0.24"` on unlocked `cargo install`
 unicode-properties = "=0.1.4"
