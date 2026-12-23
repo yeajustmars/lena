@@ -8,6 +8,18 @@ Rust language adapter for [Leña](https://github.com/yeajustmars/lena). Uses `ru
 cargo install lena-adapter-rust
 ```
 
+> _TIP_: See `--locked` install below.
+
+### Note on possible issues
+
+Work has been done to try to _pin_ specific versions for the dependencies that `lena-adapter-rust`
+uses. However, it's possible a standard cargo-install fails with dependency issues. In this case,
+simply lock the build to guarantee it installs with the proper dependencies.
+
+```bash
+cargo install --locked lena-adapter-rust
+```
+
 ## Basic Usage
 
 Usually invoked automatically by `lena`:
