@@ -16,8 +16,8 @@ exclude = ["tests/fixtures/*", ".lena/*", "dist/*"]
 lena-protocol.workspace = true
 
 anyhow.workspace = true
-tokio.workspace = true
 clap.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

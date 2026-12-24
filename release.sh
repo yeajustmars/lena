@@ -3,7 +3,7 @@
 # Leña Release script
 #         Usage: ./release.sh <new-version>
 #       Example: ./release.sh 0.2.0
-#   Description: Automates the release process for Leña workspace crates.
+#   Description: Automates the release process for Leña workspace crates and Go adapter.
 # -------------------------------------------------------------------------------
 
 # The exact order matters here! Dependencies must be published before dependents.
@@ -165,6 +165,8 @@ fi
 OLD_VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
 NEW_VERSION="${1#v}"
 TAG="v$NEW_VERSION"
+GO_TAG="lena-adapter-go/v$NEW_VERSION"
+GO_VERSION_FILE="lena-adapter-go/src/VERSION"
 
 MANIFESTS=("Cargo.toml")
 for manifest in */Cargo.toml; do
@@ -174,8 +176,10 @@ for manifest in */Cargo.toml; do
 done
 
 RESUME_MODE=false
-if [ "$OLD_VERSION" = "$NEW_VERSION" ] && git rev-parse "$TAG" >/dev/null 2>&1; then
-    echo -e "${WARN} Version ${BLUE}${NEW_VERSION}${NC} is already bumped and tag ${BLUE}${TAG}${NC} already exists."
+if [ "$OLD_VERSION" = "$NEW_VERSION" ] \
+    && git rev-parse "$TAG" >/dev/null 2>&1 \
+    && git rev-parse "$GO_TAG" >/dev/null 2>&1; then
+    echo -e "${WARN} Version ${BLUE}${NEW_VERSION}${NC} is already bumped and tags ${BLUE}${TAG}${NC} & ${BLUE}${GO_TAG}${NC} already exist."
     RESUME_MSG=$(echo -e "${ORANGE}Resume publishing remaining crates for ${NEW_VERSION}?${NC}(${GREEN}y${NC}/${RED}n${NC}): ")
     read -p "$RESUME_MSG " -n 1 -r; echo
     [[ $REPLY =~ ^[Yy]$ ]] || exit 1
@@ -185,11 +189,16 @@ else
         echo -e "$ERROR Git tag '${TAG}' already exists."
         exit 1
     fi
+    if git rev-parse "$GO_TAG" >/dev/null 2>&1; then
+        echo -e "$ERROR Git tag '${GO_TAG}' already exists."
+        exit 1
+    fi
 
     echo -e "${INFO} Found the following:"
     echo -e "  ${BLUE}OLD_VERSION:${NC} $OLD_VERSION"
     echo -e "  ${BLUE}NEW_VERSION:${NC} $NEW_VERSION"
     echo -e "          ${BLUE}TAG:${NC} $TAG"
+    echo -e "       ${BLUE}GO_TAG:${NC} $GO_TAG"
 
     CONFIG_MSG=$(echo -e "\n${ORANGE}Continue?${NC}(${GREEN}y${NC}/${RED}n${NC}): ")
     read -p "$CONFIG_MSG " -n 1 -r; echo; [[ $REPLY =~ ^[Yy]$ ]] || exit 1
@@ -200,7 +209,7 @@ fi
 if [ "$RESUME_MODE" = false ]; then
     echo -e "\n${INFO} 0. ${BOLD}Starting release:${NC} ${BLUE}${NEW_VERSION}${NC}"
 
-    echo -e "$INFO 1. ${BOLD}Cargo.toml manifests:${NC} ${BLUE}${OLD_VERSION}${NC} --> ${BLUE}${NEW_VERSION}${NC}"
+    echo -e "$INFO 1. ${BOLD}Cargo.toml manifests & Go VERSION:${NC} ${BLUE}${OLD_VERSION}${NC} --> ${BLUE}${NEW_VERSION}${NC}"
     sed -i.bak -e "s/^version = \".*\"/version = \"$NEW_VERSION\"/" Cargo.toml
     rm -f Cargo.toml.bak
 
@@ -213,25 +222,30 @@ if [ "$RESUME_MODE" = false ]; then
         done
     done
 
-    echo -e "$INFO 2. ${BOLD}Cargo.lock & build verification:${NC} syncing and checking both feature matrices"
+    printf '%s\n' "$NEW_VERSION" > "$GO_VERSION_FILE"
+
+    echo -e "$INFO 2. ${BOLD}Cargo.lock, Rust feature matrices & Go adapter verification:${NC}"
     if ! cargo check --workspace --no-default-features --quiet \
-        || ! cargo check --workspace --all-features --quiet; then
-        echo -e "$ERROR Workspace check failed; rolling back manifest changes."
-        git checkout -- "${MANIFESTS[@]}" Cargo.lock 2>/dev/null || true
+        || ! cargo check --workspace --all-features --quiet \
+        || ! (cd lena-adapter-go && go test -race ./...); then
+        echo -e "$ERROR Workspace or Go adapter verification failed; rolling back version changes."
+        git checkout -- "${MANIFESTS[@]}" Cargo.lock "$GO_VERSION_FILE" 2>/dev/null || true
         exit 1
     fi
 
     echo -e "$INFO 3. ${BOLD}Committing version bump${NC}"
-    git add "${MANIFESTS[@]}" Cargo.lock
+    git add "${MANIFESTS[@]}" Cargo.lock "$GO_VERSION_FILE"
     git commit -m "chore: bump version to $NEW_VERSION"
 
-    echo -e "$INFO 4. ${BOLD}Creating tag $TAG${NC}"
+    echo -e "$INFO 4. ${BOLD}Creating tags $TAG and $GO_TAG${NC}"
     git tag "$TAG"
+    git tag "$GO_TAG"
 
     echo -e "$INFO 5. ${BOLD}Pushing to GitHub (Triggering CI/CD)${NC}"
     CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
     git push origin "$CURRENT_BRANCH"
     git push origin "$TAG"
+    git push origin "$GO_TAG"
 else
     echo -e "\n${INFO} Resuming crates.io publish for ${BLUE}${NEW_VERSION}${NC} (skipping steps 1-5)"
 fi

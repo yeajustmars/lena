@@ -19,6 +19,7 @@ lena-protocol.workspace = true
 # -------- External/Universal --------
 anyhow.workspace = true
 clap.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -31,5 +32,9 @@ ra_ap_paths = "0.0.358"
 ra_ap_project_model = "0.0.358"
 ra_ap_syntax = "0.0.358"
 ra_ap_vfs = "0.0.358"
-# Pin to match ra_ap_* 0.0.358's `unicode-ident = "=1.0.24"` on unlocked `cargo install`
+# Workarounds for upstream breakage on unlocked `cargo install` with ra_ap_* 0.0.358
+# Remove these pins when upgrading ra_ap_* to a newer release.
+salsa = "=0.28.5"
+salsa-macros = "=0.28.5"
+salsa-macro-rules = "=0.28.5"
 unicode-properties = "=0.1.4"

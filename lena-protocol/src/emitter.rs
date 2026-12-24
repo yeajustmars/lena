@@ -1,7 +1,10 @@
 //! ND-EDN Emitter for Lena Adapters.
-//! Ensures adapters emit compliant EDN without depending on the full mesodb-core runtime.
+//! Ensures adapters emit compliant EDN without depending on the full `mesodb-core` runtime.
 
 use std::fmt::{self, Write};
+use std::io;
+
+use crate::writer::WorkerEdnBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdnValue<'a> {
@@ -54,21 +57,53 @@ impl fmt::Display for EdnValue<'_> {
 }
 
 /// Accumulates facts for a single logical transaction and formats them as a valid EDN vector.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TransactionBuilder {
     buffer: String,
     fact_count: usize,
 }
 
+impl Default for TransactionBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TransactionBuilder {
+    /// Creates a new transaction builder with a default 1 KiB buffer.
     #[must_use]
     pub fn new() -> Self {
-        let mut builder = Self {
-            buffer: String::with_capacity(1024),
+        Self::with_capacity(1024)
+    }
+
+    /// Creates a new transaction builder pre-allocated to `capacity` bytes.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut buffer = String::with_capacity(capacity.max(2));
+        buffer.push('[');
+        Self {
+            buffer,
             fact_count: 0,
-        };
-        builder.buffer.push('[');
-        builder
+        }
+    }
+
+    /// Resets the builder to an empty transaction while retaining its allocated heap capacity.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.buffer.push('[');
+        self.fact_count = 0;
+    }
+
+    /// Returns `true` if no facts have been added since construction or the last [`Self::clear`].
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.fact_count == 0
+    }
+
+    /// Returns the number of facts accumulated in the current transaction.
+    #[must_use]
+    pub const fn fact_count(&self) -> usize {
+        self.fact_count
     }
 
     /// Adds an assertion fact (`:db/add`) to the transaction.
@@ -85,7 +120,7 @@ impl TransactionBuilder {
         Ok(self)
     }
 
-    /// Adds an assertion fact (`:db/add`) to the transaction with valid time
+    /// Adds an assertion fact (`:db/add`) to the transaction with valid time.
     ///
     /// # Errors
     /// Returns `fmt::Error` if string formatting fails.
@@ -136,6 +171,23 @@ impl TransactionBuilder {
         Ok(())
     }
 
+    /// Finalizes the current transaction directly into a [`WorkerEdnBuffer`] and resets the
+    /// builder in place without allocating an intermediate `String`.
+    ///
+    /// If the builder is empty (`is_empty() == true`), nothing is written and `Ok(())` is returned.
+    ///
+    /// # Errors
+    /// Returns any I/O error reported by [`WorkerEdnBuffer::push_line`].
+    pub fn finish_into(&mut self, out: &mut WorkerEdnBuffer) -> io::Result<()> {
+        if self.fact_count == 0 {
+            return Ok(());
+        }
+        self.buffer.push(']');
+        let res = out.push_line(&self.buffer);
+        self.clear();
+        res
+    }
+
     /// Returns the finalized ND-EDN transaction string.
     #[must_use]
     pub fn finish(mut self) -> String {
@@ -147,6 +199,23 @@ impl TransactionBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writer::EdnWriter;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Clone, Default)]
+    struct CaptureSink(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CaptureSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn test_edn_value_formatting() {
@@ -179,5 +248,68 @@ mod tests {
             result,
             r#"[[:db/add 1001 :entity/type :type/function] [:db/add 1001 :symbol/name "process_order"]]"#
         );
+    }
+
+    #[test]
+    fn test_transaction_builder_reuse_and_clear_parity() {
+        let sink = CaptureSink::default();
+        let writer = EdnWriter::with_sink(sink.clone(), 4096, 4096, 8);
+
+        let mut reusable = TransactionBuilder::with_capacity(2048);
+        assert!(reusable.is_empty());
+        let initial_cap = reusable.buffer.capacity();
+
+        {
+            let mut worker = writer.worker_buffer();
+
+            // Empty finish_into is a no-op
+            reusable.finish_into(&mut worker).unwrap();
+
+            reusable
+                .add(10, ":entity/type", EdnValue::Keyword(":type/function"))
+                .unwrap();
+            reusable
+                .add(10, ":symbol/name", EdnValue::String("alpha"))
+                .unwrap();
+            assert_eq!(reusable.fact_count(), 2);
+            reusable.finish_into(&mut worker).unwrap();
+
+            assert!(reusable.is_empty());
+            assert_eq!(reusable.fact_count(), 0);
+            assert!(reusable.buffer.capacity() >= initial_cap);
+
+            reusable
+                .add(20, ":symbol/name", EdnValue::String("beta"))
+                .unwrap();
+            reusable.finish_into(&mut worker).unwrap();
+
+            worker.flush().unwrap();
+        }
+
+        let stats = writer.finish().unwrap();
+        assert_eq!(stats.lines_written, 2);
+
+        let mut oneshot_1 = TransactionBuilder::new();
+        oneshot_1
+            .add(10, ":entity/type", EdnValue::Keyword(":type/function"))
+            .unwrap();
+        oneshot_1
+            .add(10, ":symbol/name", EdnValue::String("alpha"))
+            .unwrap();
+
+        let mut oneshot_2 = TransactionBuilder::new();
+        oneshot_2
+            .add(20, ":symbol/name", EdnValue::String("beta"))
+            .unwrap();
+
+        let expected = format!("{}\n{}\n", oneshot_1.finish(), oneshot_2.finish());
+        let actual = String::from_utf8(
+            sink.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }
