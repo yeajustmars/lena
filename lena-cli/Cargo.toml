@@ -23,7 +23,7 @@ clap.workspace = true
 clap_complete.workspace = true
 dirs.workspace = true
 indicatif.workspace = true
-tokio = { workspace = true, features = ["process", "rt-multi-thread", "io-util", "fs"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "io-util", "fs", "sync"] }
 minijinja.workspace = true
 comfy-table.workspace = true
 regex.workspace = true

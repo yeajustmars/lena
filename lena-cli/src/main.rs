@@ -12,7 +12,7 @@ mod skeleton;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use lena_core::{config::LenaConfig, db::LenaDb};
+use lena_core::{config::LenaConfig, db::LenaDb, state::IndexMode};
 use std::{path::PathBuf, sync::Arc};
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
@@ -108,15 +108,27 @@ enum Commands {
         /// Target directory to index
         #[arg(default_value = ".")]
         target: PathBuf,
-        /// Maximum number of concurrent subprocesses (default: 16)
-        #[arg(long, default_value = "16")]
-        concurrency: usize,
+        /// Maximum number of concurrent adapter subprocesses (defaults to host-aware dynamic budget)
+        #[arg(long)]
+        concurrency: Option<usize>,
+        /// Total CPU worker thread budget shared across concurrent adapters (defaults to host-aware budget)
+        #[arg(short = 'j', long = "threads")]
+        threads: Option<usize>,
         /// Specific adapter(s) to run (e.g., -a rust -a python)
         #[arg(short = 'a', long = "adapter", required_unless_present = "all")]
         adapters: Option<Vec<String>>,
         /// Run all installed adapters registered in lena.toml
         #[arg(short = 'A', long, conflicts_with = "adapters")]
         all: bool,
+        /// Continue an interrupted or partially failed run from .lena/state/
+        #[arg(long)]
+        resume: bool,
+        /// Force-process all discovered files, ignoring cached unchanged status while reusing EntityIds
+        #[arg(long, visible_alias = "overwrite", conflicts_with = "resume")]
+        force: bool,
+        /// Exit non-zero if any adapter reports failed files, error diagnostics, or validation errors (CI mode)
+        #[arg(long)]
+        strict: bool,
         /// Run the full adapter and validation pipeline without writing to the database
         #[arg(long)]
         dry_run: bool,
@@ -209,7 +221,45 @@ enum Commands {
         /// Optional path to save the output file directly
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Exclude files or directories matching Unix globs (repeatable, e.g. -x "*.lock" -x "tests/**")
+        #[arg(short = 'x', long = "exclude-file")]
+        exclude_files: Vec<String>,
+        /// Exclude relative paths matching Rust regex patterns (repeatable, e.g. -X "_test\\.rs$")
+        #[arg(short = 'X', long = "exclude-pattern")]
+        exclude_patterns: Vec<String>,
+        /// Include only files matching Unix globs (repeatable, e.g. -i "src/**/*.rs" -i "Cargo.toml")
+        #[arg(short = 'i', long = "include-file")]
+        include_files: Vec<String>,
+        /// Include only relative paths matching Rust regex patterns (repeatable, e.g. -I "\\.rs$")
+        #[arg(short = 'I', long = "include-pattern")]
+        include_patterns: Vec<String>,
     },
+}
+
+fn compute_backend_descriptor(cli: &Cli, config: &LenaConfig) -> String {
+    let http_url = cli
+        .db_url
+        .clone()
+        .or_else(|| config.database.http_url.clone());
+    let flight_url = cli
+        .flight_url
+        .clone()
+        .or_else(|| config.database.flight_url.clone());
+
+    if http_url.is_some() || flight_url.is_some() {
+        format!(
+            "remote:{}|{}",
+            http_url.unwrap_or_default().trim_end_matches('/'),
+            flight_url.unwrap_or_default().trim_end_matches('/'),
+        )
+    } else {
+        let db_path = cli
+            .db_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&config.database.path));
+        let canonical = std::fs::canonicalize(&db_path).unwrap_or(db_path);
+        format!("embedded:{}", canonical.display())
+    }
 }
 
 async fn open_db(cli: &Cli, config: &LenaConfig) -> Result<Arc<LenaDb>> {
@@ -301,8 +351,18 @@ async fn main() -> Result<()> {
             clap_complete::generate(*shell, &mut cmd, bin_name, &mut std::io::stdout());
             return Ok(());
         }
-        Commands::Snapshot { path, format, out } => {
-            use lena_core::exporter::{ExportFormat, export_directory};
+        Commands::Snapshot {
+            path,
+            format,
+            out,
+            exclude_files,
+            exclude_patterns,
+            include_files,
+            include_patterns,
+        } => {
+            use lena_core::exporter::{
+                ExportFormat, SnapshotFilterOptions, export_directory_with_options,
+            };
 
             let export_fmt = match format.to_lowercase().as_str() {
                 "xml" => ExportFormat::Xml,
@@ -310,7 +370,14 @@ async fn main() -> Result<()> {
                 _ => anyhow::bail!("Invalid format. Use 'markdown' or 'xml'."),
             };
 
-            let content = export_directory(path, export_fmt)?;
+            let filters = SnapshotFilterOptions {
+                include_files: include_files.clone(),
+                include_patterns: include_patterns.clone(),
+                exclude_files: exclude_files.clone(),
+                exclude_patterns: exclude_patterns.clone(),
+            };
+
+            let content = export_directory_with_options(path, export_fmt, &filters)?;
             if let Some(out_path) = out {
                 std::fs::write(out_path, content)?;
                 println!("Snapshot successfully exported to {}", out_path.display());
@@ -326,7 +393,8 @@ async fn main() -> Result<()> {
 
     if let Commands::Check { target } = &cli.command {
         println!(
-            "Validating Leña configuration and adapters for target: {}",
+            "Validating Leña v{} configuration and adapters for target: {}",
+            env!("CARGO_PKG_VERSION"),
             target.display()
         );
         println!("Configuration loaded successfully.");
@@ -334,6 +402,38 @@ async fn main() -> Result<()> {
             "Total registered adapters: {}",
             config.adapters.registered.len()
         );
+
+        let mut sorted: Vec<(&String, &lena_core::config::AdapterDefinition)> =
+            config.adapters.registered.iter().collect();
+        sorted.sort_by_key(|(lang, _)| *lang);
+
+        let mut checked_bins = std::collections::HashMap::<PathBuf, Option<String>>::new();
+        for (lang, def) in sorted {
+            if let Some(bin_path) = adapter::resolve_binary(&def.command) {
+                let raw_ver = if let Some(cached) = checked_bins.get(&bin_path) {
+                    cached.clone()
+                } else {
+                    let fetched = adapter::get_adapter_version(&bin_path).await;
+                    checked_bins.insert(bin_path.clone(), fetched.clone());
+                    fetched
+                };
+                let ver_label = raw_ver.as_deref().unwrap_or("unknown version");
+                println!("  ✔ [{lang}] {} ({ver_label})", bin_path.display());
+
+                if let Some(ref raw) = raw_ver
+                    && let Some(warn_msg) = adapter::format_version_drift_warning(
+                        &def.command,
+                        env!("CARGO_PKG_VERSION"),
+                        raw,
+                    )
+                {
+                    tracing::warn!("{warn_msg}");
+                }
+            } else {
+                println!("  - [{lang}] '{}' not installed", def.command);
+            }
+        }
+
         if cli.db_url.is_some()
             || config.database.http_url.is_some()
             || cli.flight_url.is_some()
@@ -346,6 +446,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let backend_descriptor = compute_backend_descriptor(&cli, &config);
+    let verbose = cli.verbose;
     let db = open_db(&cli, &config).await?;
 
     let cmd_result: Result<()> = match cli.command {
@@ -365,18 +467,35 @@ async fn main() -> Result<()> {
         Commands::Index {
             target,
             concurrency,
+            threads,
             adapters,
             all,
+            resume,
+            force,
+            strict,
             dry_run,
         } => {
+            let mode = if force {
+                IndexMode::Force
+            } else if resume {
+                IndexMode::Resume
+            } else {
+                IndexMode::Incremental
+            };
+
             index::run(
                 &db,
                 index::IndexOptions {
                     target,
                     concurrency,
+                    threads,
                     explicit_adapters: adapters,
                     run_all: all,
                     dry_run,
+                    mode,
+                    strict,
+                    verbose,
+                    backend_descriptor,
                     config: config.adapters,
                     report_config: config.report,
                 },
