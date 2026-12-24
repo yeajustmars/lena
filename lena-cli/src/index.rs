@@ -518,7 +518,7 @@ struct AdapterTask {
     db: Arc<LenaDb>,
     registry: Arc<GraphSymbolRegistry>,
     coordinator: Arc<CheckpointCoordinator>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    semaphore: Arc<Semaphore>,
     pb: ProgressBar,
     overall: Arc<OverallProgress>,
     report: Arc<Mutex<IndexingReport>>,
@@ -544,6 +544,30 @@ fn expand_tilde(path_str: &str) -> String {
     path_str.to_string()
 }
 
+fn resolve_uncommitted_file_failures(
+    dry_run: bool,
+    exit_ok: bool,
+    queued_files: u64,
+    observed_files_done: u64,
+    coordinator: &CheckpointCoordinator,
+    lang: &str,
+) -> usize {
+    if dry_run {
+        if exit_ok {
+            0
+        } else {
+            usize::try_from(queued_files.saturating_sub(observed_files_done)).unwrap_or(0)
+        }
+    } else {
+        coordinator
+            .finalize_adapter(lang, exit_ok)
+            .unwrap_or_else(|err| {
+                error!("[{lang}] Failed to finalize checkpoint state: {err}");
+                0
+            })
+    }
+}
+
 async fn run_adapter(task: AdapterTask) -> AdapterTaskResult {
     let AdapterTask {
         launch,
@@ -551,7 +575,7 @@ async fn run_adapter(task: AdapterTask) -> AdapterTaskResult {
         db,
         registry,
         coordinator,
-        permit: _permit,
+        semaphore,
         pb,
         overall,
         report,
@@ -562,6 +586,18 @@ async fn run_adapter(task: AdapterTask) -> AdapterTaskResult {
     } = task;
 
     let lang = launch.lang;
+    let Ok(_permit) = semaphore.acquire_owned().await else {
+        return AdapterTaskResult {
+            lang,
+            facts_ingested: 0,
+            summary: AdapterSummary {
+                status: AdapterRunStatus::Failed,
+                ..Default::default()
+            },
+            fatal_error: Some("Adapter concurrency semaphore closed unexpectedly".to_string()),
+        };
+    };
+
     let adapter_start = Instant::now();
 
     let queued_files = launch.scan_plan.as_ref().map_or(0, |p| {
@@ -744,20 +780,23 @@ async fn run_adapter(task: AdapterTask) -> AdapterTaskResult {
     let exit_code = wait_res.as_ref().ok().and_then(|s| s.code());
     let exit_ok = wait_res.as_ref().is_ok_and(|s| s.success());
 
-    let newly_failed_pending = coordinator
-        .finalize_adapter(&lang, exit_ok)
-        .unwrap_or_else(|err| {
-            error!("[{lang}] Failed to finalize checkpoint state: {err}");
-            0
-        });
-
-    // Snap adapter & overall bars to 100% for this adapter
-    let final_state = {
+    // Capture observed progress before snapping bars to 100%
+    let (observed_files_done, final_state) = {
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let observed = st.files_done;
         let rem = st.finish();
         overall.add_units(rem.units_delta, rem.files_delta, rem.bytes_delta);
-        st.clone()
+        (observed, st.clone())
     };
+
+    let newly_failed_pending = resolve_uncommitted_file_failures(
+        dry_run,
+        exit_ok,
+        queued_files,
+        observed_files_done,
+        &coordinator,
+        &lang,
+    );
 
     let (ingest_stats, ingest_err_msg) = match ingest_result {
         Ok(stats) => (stats, None),
@@ -1256,12 +1295,15 @@ pub async fn run(db: &Arc<LenaDb>, opts: IndexOptions) -> Result<()> {
         let mut join_set = JoinSet::new();
 
         for (idx, launch) in launches.into_iter().enumerate() {
-            let permit = Arc::clone(&semaphore).acquire_owned().await?;
             let prefix = if idx + 1 == launch_count {
                 "└─ "
             } else {
                 "├─ "
             };
+            let queued_count = launch
+                .scan_plan
+                .as_ref()
+                .map_or(0, |p| p.queued_files.len());
             let pb = multi.add(ProgressBar::new(1));
             if is_tty {
                 pb.set_style(
@@ -1271,6 +1313,10 @@ pub async fn run(db: &Arc<LenaDb>, opts: IndexOptions) -> Result<()> {
                     .unwrap()
                     .progress_chars("█▓░"),
                 );
+                pb.set_message(format!(
+                    "{:<10} [wait] 0/{queued_count} files • queued",
+                    launch.lang
+                ));
             }
 
             join_set.spawn(run_adapter(AdapterTask {
@@ -1279,7 +1325,7 @@ pub async fn run(db: &Arc<LenaDb>, opts: IndexOptions) -> Result<()> {
                 db: Arc::clone(db),
                 registry: Arc::clone(&registry),
                 coordinator: Arc::clone(&coordinator),
-                permit,
+                semaphore: Arc::clone(&semaphore),
                 pb,
                 overall: Arc::clone(&overall),
                 report: Arc::clone(&index_report),
@@ -1290,33 +1336,39 @@ pub async fn run(db: &Arc<LenaDb>, opts: IndexOptions) -> Result<()> {
             }));
         }
 
+        let mut deferred_warnings: Vec<String> = Vec::new();
         while let Some(res) = join_set.join_next().await {
             match res {
                 Ok(task_res) => {
                     total_facts += task_res.facts_ingested;
                     total_files_indexed += task_res.summary.files_parsed;
                     if let Some(err_msg) = task_res.fatal_error {
-                        error!("{err_msg}");
                         fatal_errors.push(err_msg);
                     } else if task_res.summary.status == AdapterRunStatus::PartialFailure {
-                        warn!(
+                        deferred_warnings.push(format!(
                             "[{}] completed with partial failures ({} failed file(s), {} error diag(s))",
                             task_res.lang,
                             task_res.summary.files_failed,
                             task_res.summary.error_count,
-                        );
+                        ));
                     }
                 }
                 Err(join_err) => {
-                    let msg = format!("Adapter task panicked: {join_err}");
-                    error!("{msg}");
-                    fatal_errors.push(msg);
+                    fatal_errors.push(format!("Adapter task panicked: {join_err}"));
                 }
             }
         }
-    }
 
-    multi.clear().ok();
+        multi.clear().ok();
+        for err_msg in &fatal_errors {
+            error!("{err_msg}");
+        }
+        for warn_msg in &deferred_warnings {
+            warn!("{warn_msg}");
+        }
+    } else {
+        multi.clear().ok();
+    }
 
     // 6. Finalize Report & Checkpoint Persistence BEFORE Checking Exit Policy
     let elapsed = start_time.elapsed();
@@ -1537,5 +1589,68 @@ mod tests {
         assert!(rendered.contains("✖ failed (2)"));
         assert!(rendered.contains("⏭ cached"));
         assert!(rendered.contains("80ms / 120ms"));
+    }
+
+    #[test]
+    fn test_dry_run_does_not_sweep_uncommitted_pending_files_to_failed() {
+        use lena_protocol::sidecar::FileDoneMarker;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(src_dir.join(name), "pub fn demo() {}\n").unwrap();
+        }
+
+        let langs = HashSet::from(["rust".to_string()]);
+        let noop = |_: usize, _: u64| {};
+        let scan_plan = plan_workspace_scan(
+            dir.path(),
+            &langs,
+            IndexMode::Incremental,
+            None,
+            "embedded:test",
+            1,
+            Some(&noop),
+        )
+        .unwrap();
+        assert_eq!(scan_plan.total_queued_files, 3);
+
+        // 1. Dry-run with clean exit (0 DB commits): must report 0 failed files
+        let dry_coord = CheckpointCoordinator::new(
+            scan_plan.next_state.clone(),
+            dir.path().join("dry.json"),
+            true,
+        );
+        assert_eq!(
+            resolve_uncommitted_file_failures(true, true, 3, 3, &dry_coord, "rust"),
+            0
+        );
+        // Crashed dry-run after 1 of 3 files: must report 2 unprocessed failures
+        assert_eq!(
+            resolve_uncommitted_file_failures(true, false, 3, 1, &dry_coord, "rust"),
+            2
+        );
+
+        // 2. Live run with 1 of 3 files committed: sweeps the 2 uncommitted files to Failed
+        let live_coord =
+            CheckpointCoordinator::new(scan_plan.next_state, dir.path().join("live.json"), false);
+        let file_a = src_dir.join("a.rs").to_string_lossy().to_string();
+        live_coord
+            .mark_files_committed(
+                "rust",
+                &[FileDoneMarker {
+                    file: file_a,
+                    rel_path: "src/a.rs".to_string(),
+                    bytes: 17,
+                    facts: 10,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_uncommitted_file_failures(false, true, 3, 3, &live_coord, "rust"),
+            2
+        );
     }
 }
