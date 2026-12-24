@@ -736,19 +736,18 @@ fn find_package_name_shared(file_path: &Path, cache: &RwLock<HashMap<PathBuf, St
     let mut current_dir = file_path.parent();
 
     while let Some(dir) = current_dir {
-        if let Some(cached) = cache
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(dir)
-            .cloned()
-        {
+        let cached = {
+            let guard = cache.read().unwrap_or_else(PoisonError::into_inner);
+            guard.get(dir).cloned()
+        };
+        if let Some(pkg_name) = cached {
             if !visited_dirs.is_empty() {
                 let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
                 for v in visited_dirs {
-                    guard.insert(v, cached.clone());
+                    guard.insert(v, pkg_name.clone());
                 }
             }
-            return cached;
+            return pkg_name;
         }
 
         let cargo_toml = dir.join("Cargo.toml");
