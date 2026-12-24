@@ -19,6 +19,7 @@ lena-protocol.workspace = true
 # -------- External/Universal --------
 anyhow.workspace = true
 clap.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
