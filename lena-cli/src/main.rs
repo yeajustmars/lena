@@ -236,6 +236,56 @@ enum Commands {
     },
 }
 
+fn normalize_embedded_db_path(path: &std::path::Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+
+    let mut tail = Vec::new();
+    let mut cursor = cleaned.as_path();
+    while let Some(name) = cursor.file_name() {
+        if let Ok(canonical_existing) = std::fs::canonicalize(cursor) {
+            let mut resolved = canonical_existing;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+
+    if let Ok(canonical_root) = std::fs::canonicalize(cursor) {
+        let mut resolved = canonical_root;
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+        return resolved;
+    }
+
+    cleaned
+}
+
 fn compute_backend_descriptor(cli: &Cli, config: &LenaConfig) -> String {
     let http_url = cli
         .db_url
@@ -257,7 +307,7 @@ fn compute_backend_descriptor(cli: &Cli, config: &LenaConfig) -> String {
             .db_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(&config.database.path));
-        let canonical = std::fs::canonicalize(&db_path).unwrap_or(db_path);
+        let canonical = normalize_embedded_db_path(&db_path);
         format!("embedded:{}", canonical.display())
     }
 }

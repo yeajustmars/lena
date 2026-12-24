@@ -39,8 +39,8 @@ criterion = { version = "0.5.1", features = ["async_tokio"] }
 dirs = "5.0"
 indicatif = "0.17"
 libloading = "0.8.0"
-mesodb-core = "0.4"
-mesodb-edn-macros = "0.4"
+mesodb-core = "0.4.1"
+mesodb-edn-macros = "0.4.1"
 minijinja = "2.0"
 ordered-float = "5.3.0"
 parquet = { version = "58.2.0", default-features = false }
@@ -62,7 +62,7 @@ which = "8.0.6"
 arrow-flight = "58.2.0"
 tonic = "0.14.6"
 futures = "0.3"
-mesodb-server = "0.4"
+mesodb-server = "0.4.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # ==============================================================================
