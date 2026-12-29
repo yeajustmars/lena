@@ -21,10 +21,10 @@ use lena_protocol::{
     id::{call_site_id, stable_entity_id},
     manifest::{AdapterManifest, ManifestFile, SeededSymbol, normalize_rel_path},
     schema::{
-        ATTR_CALL_CALLEE, ATTR_CALL_CALLER, ATTR_ENTITY_LANGUAGE, ATTR_ENTITY_TYPE, ATTR_LOC_FILE,
-        ATTR_LOC_START_COL, ATTR_LOC_START_LINE, ATTR_PARENT_ENTITY, ATTR_SYMBOL_CONTAINER,
-        ATTR_SYMBOL_EXTERNAL, ATTR_SYMBOL_FQSN, ATTR_SYMBOL_MODULE, ATTR_SYMBOL_NAME,
-        TYPE_CALL_SITE, TYPE_MODULE,
+        ATTR_CALL_CALLEE, ATTR_CALL_CALLER, ATTR_ENTITY_LANGUAGE, ATTR_ENTITY_TYPE,
+        ATTR_LOC_END_COL, ATTR_LOC_END_LINE, ATTR_LOC_FILE, ATTR_LOC_START_COL,
+        ATTR_LOC_START_LINE, ATTR_PARENT_ENTITY, ATTR_SYMBOL_CONTAINER, ATTR_SYMBOL_EXTERNAL,
+        ATTR_SYMBOL_FQSN, ATTR_SYMBOL_MODULE, ATTR_SYMBOL_NAME, TYPE_CALL_SITE, TYPE_MODULE,
     },
     sidecar::{
         AtomicPhaseTracker, DiagnosticEvent, FileDoneMarker, ProgressEvent, ProgressStatus,
@@ -101,6 +101,8 @@ struct ExtractedTsSymbol {
     end_byte: usize,
     start_line: i64,
     start_col: i64,
+    end_line: i64,
+    end_col: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +331,7 @@ fn extract_ts_file_single_pass(
 
                 if seen_symbols.insert((start_byte, end_byte, fqsn.clone())) {
                     let pos = capture.node.start_position();
+                    let end = parent_node.end_position();
                     symbols.push(ExtractedTsSymbol {
                         name: name.to_string(),
                         entity_type: entity_type.to_string(),
@@ -338,6 +341,8 @@ fn extract_ts_file_single_pass(
                         end_byte,
                         start_line: i64::try_from(pos.row + 1).unwrap_or(1),
                         start_col: i64::try_from(pos.column + 1).unwrap_or(1),
+                        end_line: i64::try_from(end.row + 1).unwrap_or(1),
+                        end_col: i64::try_from(end.column + 1).unwrap_or(1),
                     });
                 }
             } else if capture_name == "call.callee"
@@ -522,6 +527,8 @@ fn emit_extracted_file_into(
         tx.add(sym_id, ATTR_LOC_FILE, EdnValue::String(&file.rel_path))?;
         tx.add(sym_id, ATTR_LOC_START_LINE, EdnValue::Int(sym.start_line))?;
         tx.add(sym_id, ATTR_LOC_START_COL, EdnValue::Int(sym.start_col))?;
+        tx.add(sym_id, ATTR_LOC_END_LINE, EdnValue::Int(sym.end_line))?;
+        tx.add(sym_id, ATTR_LOC_END_COL, EdnValue::Int(sym.end_col))?;
 
         if let Some(ref container) = sym.container {
             tx.add(sym_id, ATTR_SYMBOL_CONTAINER, EdnValue::String(container))?;
@@ -1131,6 +1138,27 @@ mod tests {
         let output = facts.join("\n");
         assert!(output.contains(":symbol/fqsn \"bash:edge_cases::deploy_server\""));
         assert!(output.contains(":type/call-site"));
+    }
+
+    #[test]
+    fn test_definitions_record_where_they_end() {
+        let source = "function one() {}\n\nconst two = () => {\n  one();\n};\n";
+        let facts = run_ts_fixture(
+            &Language::from(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+            source,
+            DEFAULT_TYPESCRIPT_SCM,
+            "src/ends.ts",
+            "ends",
+            "typescript",
+        );
+        let ends_at = |name: &str, line: i64, col: i64| {
+            let fqsn = format!(":symbol/fqsn \"typescript:ends::{name}\"");
+            let tx = facts.iter().find(|f| f.contains(&fqsn)).unwrap();
+            assert!(tx.contains(&format!(":location/end-line {line}]")), "{tx}");
+            assert!(tx.contains(&format!(":location/end-col {col}]")), "{tx}");
+        };
+        ends_at("one", 1, 18);
+        ends_at("two", 5, 2);
     }
 
     // Helper for loading file-based fixtures
