@@ -12,6 +12,11 @@ Tree-sitter language adapter for [Leña](https://github.com/yeajustmars/lena). E
 * `ruby` (`rb`)
 * `bash` (`sh`)
 
+## How calls are matched
+
+* **TypeScript and JavaScript** follow relative imports and re-exports to the file that defines a function. A call on an object (`cart.add()`) only matches methods and functions in objects. Where an import names a package or an alias such as `@/api`, and in files without any `import` or `export`, calls are matched by name.
+* **Other languages** match calls by name: the only definition with that name, or else the one in the same file.
+
 ## Installation
 
 ```bash
