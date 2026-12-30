@@ -3,6 +3,8 @@
 #![deny(warnings)]
 #![warn(clippy::all, clippy::pedantic)]
 
+mod scope;
+
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -32,6 +34,8 @@ use lena_protocol::{
     },
     writer::{EdnWriter, WorkerEdnBuffer},
 };
+
+use scope::{Receiver, Scope, follows_imports};
 
 const DEFAULT_PYTHON_SCM: &str = include_str!("queries/python.scm");
 const DEFAULT_JAVASCRIPT_SCM: &str = include_str!("queries/javascript.scm");
@@ -73,10 +77,20 @@ struct Args {
 pub struct SymbolTable {
     /// Maps raw symbol names (e.g., `"processPayment"`) to candidate FQSNs globally.
     pub global_symbols: HashMap<String, Vec<String>>,
+    /// Every known FQSN.
+    pub fqsns: HashSet<String>,
+    /// FQSNs of methods and of functions that belong to an object.
+    pub on_objects: HashSet<String>,
+    /// Imports and exports by logical module, for languages that are resolved through them.
+    pub scopes: HashMap<String, Scope>,
 }
 
 impl SymbolTable {
-    fn insert_candidate(&mut self, name: String, fqsn: String) {
+    fn insert_candidate(&mut self, name: String, fqsn: String, on_object: bool) {
+        self.fqsns.insert(fqsn.clone());
+        if on_object {
+            self.on_objects.insert(fqsn.clone());
+        }
         let entry = self.global_symbols.entry(name).or_default();
         if !entry.contains(&fqsn) {
             entry.push(fqsn);
@@ -97,6 +111,8 @@ struct ExtractedTsSymbol {
     entity_type: String,
     fqsn: String,
     container: Option<String>,
+    /// Whether it is called on an object: a method, or a function assigned to a property.
+    on_object: bool,
     start_byte: usize,
     end_byte: usize,
     start_line: i64,
@@ -108,6 +124,7 @@ struct ExtractedTsSymbol {
 #[derive(Debug, Clone)]
 struct ExtractedTsCall {
     target_name: String,
+    receiver: Receiver,
     start_byte: usize,
     line: i64,
     col: i64,
@@ -123,6 +140,7 @@ struct ExtractedTsFile {
     logical_module: String,
     symbols: Vec<ExtractedTsSymbol>,
     calls: Vec<ExtractedTsCall>,
+    scope: Option<Scope>,
 }
 
 #[must_use]
@@ -273,6 +291,39 @@ fn find_enclosing_container(
     Ok(None)
 }
 
+/// Whether a definition belongs to an object without being in a class: `{ run() {} }` or
+/// `app.run = function run() {}`.
+fn is_called_on_object(definition: tree_sitter::Node<'_>) -> bool {
+    match definition.kind() {
+        "method_definition" => true,
+        "function_expression" => definition
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), "assignment_expression" | "pair")),
+        _ => false,
+    }
+}
+
+/// What a call is made on, from the name that is called.
+fn receiver_of(
+    callee: tree_sitter::Node<'_>,
+    source_code: &str,
+) -> Result<Receiver, std::str::Utf8Error> {
+    let object = callee
+        .parent()
+        .filter(|p| p.kind() == "member_expression")
+        .and_then(|p| p.child_by_field_name("object"));
+    Ok(match object {
+        None => Receiver::None,
+        Some(o) if o.kind() == "this" => {
+            Receiver::This(find_enclosing_container(callee, source_code)?)
+        }
+        Some(o) if o.kind() == "identifier" => {
+            Receiver::Name(o.utf8_text(source_code.as_bytes())?.to_string())
+        }
+        Some(_) => Receiver::Other,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_ts_file_single_pass(
     tree: &tree_sitter::Tree,
@@ -326,6 +377,7 @@ fn extract_ts_file_single_pass(
                 };
 
                 let parent_node = capture.node.parent().unwrap_or(capture.node);
+                let on_object = container.is_some() || is_called_on_object(parent_node);
                 let start_byte = parent_node.start_byte();
                 let end_byte = parent_node.end_byte();
 
@@ -337,6 +389,7 @@ fn extract_ts_file_single_pass(
                         entity_type: entity_type.to_string(),
                         fqsn,
                         container,
+                        on_object,
                         start_byte,
                         end_byte,
                         start_line: i64::try_from(pos.row + 1).unwrap_or(1),
@@ -353,6 +406,7 @@ fn extract_ts_file_single_pass(
                     let pos = capture.node.start_position();
                     calls.push(ExtractedTsCall {
                         target_name: target_name.to_string(),
+                        receiver: receiver_of(capture.node, source_code)?,
                         start_byte,
                         line: i64::try_from(pos.row + 1).unwrap_or(1),
                         col: i64::try_from(pos.column + 1).unwrap_or(1),
@@ -362,6 +416,9 @@ fn extract_ts_file_single_pass(
         }
     }
 
+    let scope =
+        follows_imports(lang_tag).then(|| Scope::read(tree.root_node(), source_code, &rel_path));
+
     Ok(ExtractedTsFile {
         disk_path,
         rel_path,
@@ -369,6 +426,7 @@ fn extract_ts_file_single_pass(
         logical_module,
         symbols,
         calls,
+        scope,
     })
 }
 
@@ -386,7 +444,8 @@ fn sanitize_atomic_target(raw: &str) -> &str {
     atomic.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
 }
 
-fn resolve_call_target(
+/// Finds a definition by its name alone: the only one, or else the one in the same file.
+fn resolve_by_name(
     target_name: &str,
     logical_module: &str,
     lang_tag: &str,
@@ -435,8 +494,13 @@ fn emit_ts_calls_into(
         };
 
         let caller_id = hash_id(caller_fqsn);
-        let (target_fqsn, is_external) =
-            resolve_call_target(&call.target_name, &file.logical_module, lang_tag, table);
+        let (target_fqsn, is_external) = scope::resolve(
+            &call.target_name,
+            &call.receiver,
+            &file.logical_module,
+            lang_tag,
+            table,
+        );
         let target_id = hash_id(&target_fqsn);
         let ordinal = u64::try_from(idx).unwrap_or(0);
         let cs_id = call_site_id(
@@ -603,7 +667,10 @@ pub fn discover_symbols(
     )?;
 
     for sym in extracted.symbols {
-        table.insert_candidate(sym.name, sym.fqsn);
+        table.insert_candidate(sym.name, sym.fqsn, sym.on_object);
+    }
+    if let Some(scope) = extracted.scope {
+        table.scopes.insert(extracted.logical_module, scope);
     }
     Ok(())
 }
@@ -904,12 +971,19 @@ fn run_pipeline_with_io(
     let lang_prefix = format!("{lang_tag}:");
     for sym in seeded_symbols {
         if sym.fqsn.starts_with(&lang_prefix) && !sym.name.is_empty() {
-            table.insert_candidate(sym.name.clone(), sym.fqsn.clone());
+            // Between its module and its name, a method has its class.
+            let plain = format!("{lang_prefix}{}::{}", sym.module, sym.name);
+            table.insert_candidate(sym.name.clone(), sym.fqsn.clone(), sym.fqsn != plain);
         }
     }
     for file in &extracted_files {
+        if let Some(scope) = &file.scope {
+            table
+                .scopes
+                .insert(file.logical_module.clone(), scope.clone());
+        }
         for sym in &file.symbols {
-            table.insert_candidate(sym.name.clone(), sym.fqsn.clone());
+            table.insert_candidate(sym.name.clone(), sym.fqsn.clone(), sym.on_object);
         }
     }
 
@@ -1393,5 +1467,330 @@ mod tests {
         assert!(first_stub_idx < first_done_idx);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the whole pipeline on a project and returns its calls as `caller > callee`,
+    /// without the language. Unknown callees are `external::name`.
+    fn calls_between(lang: &str, sources: &[(&str, &str)], seeded: &[SeededSymbol]) -> Vec<String> {
+        let dir = make_temp_dir("calls");
+        let files: Vec<ManifestFile> = sources
+            .iter()
+            .map(|(rel, body)| {
+                let full = dir.join(rel);
+                fs::create_dir_all(full.parent().unwrap()).unwrap();
+                fs::write(&full, body).unwrap();
+                ManifestFile {
+                    path: full.to_string_lossy().to_string(),
+                    rel_path: (*rel).to_string(),
+                    bytes: u64::try_from(body.len()).unwrap(),
+                    content_hash: String::new(),
+                }
+            })
+            .collect();
+        let (language, query, _, tag) = setup_parser(lang).unwrap();
+        let ts_query = Query::new(&language, query).unwrap();
+        let sink = VecCaptureSink::default();
+        run_pipeline_with_io(
+            &files,
+            seeded,
+            0,
+            0,
+            &language,
+            &ts_query,
+            tag,
+            2,
+            &SidecarEmitter::with_sink(VecCaptureSink::default()),
+            EdnWriter::with_sink(sink.clone(), 4096, 256, 16),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let out = sink.contents();
+        let quoted = |line: &str, attr: &str| -> Option<String> {
+            let rest = line.split(&format!("{attr} \"")).nth(1)?;
+            Some(rest.split('"').next()?.to_string())
+        };
+        let mut names: HashMap<u64, String> = seeded
+            .iter()
+            .map(|s| (hash_id(&s.fqsn), s.fqsn.clone()))
+            .collect();
+        for line in out.lines() {
+            if let Some(fqsn) = quoted(line, ":symbol/fqsn") {
+                names.insert(hash_id(&fqsn), fqsn);
+            }
+        }
+        let end = |line: &str, attr: &str| -> String {
+            let rest = line.split(&format!("{attr} ")).nth(1).unwrap();
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let name = names.get(&digits.parse().unwrap());
+            name.map_or("nowhere".to_string(), |n| {
+                n.trim_start_matches(&format!("{tag}:")).to_string()
+            })
+        };
+        let mut calls: Vec<String> = out
+            .lines()
+            .filter(|l| l.contains(":type/call-site"))
+            .map(|l| format!("{} > {}", end(l, ":call/caller"), end(l, ":call/callee")))
+            .collect();
+        calls.sort();
+        calls.dedup();
+        calls
+    }
+
+    #[test]
+    fn an_imported_name_is_the_one_from_that_file() {
+        let calls = calls_between(
+            "typescript",
+            &[
+                (
+                    "src/api.ts",
+                    "export const get = () => 1;\nexport function list() {}\n",
+                ),
+                (
+                    "server/places.ts",
+                    "export function get() {}\nexport function list() {}\n",
+                ),
+                (
+                    "src/main.ts",
+                    "import { get, list as all } from \"./api.ts\";\n\
+                     import * as places from '../server/places';\n\
+                     function run() { get(); all(); places.get(); places.nope(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            calls,
+            [
+                "src/main::run > external::nope",
+                "src/main::run > server/places::get",
+                "src/main::run > src/api::get",
+                "src/main::run > src/api::list",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_on_an_object_is_never_a_plain_function() {
+        let calls = calls_between(
+            "typescript",
+            &[
+                (
+                    "a.ts",
+                    "export function add() {}\nexport class Cart { total() {} }\n",
+                ),
+                (
+                    "b.ts",
+                    "import { x } from './c';\n\
+                     function run(set) { set.add(1); set.total(); }\n\
+                     function call(add) { add(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            calls,
+            [
+                "b::call > external::add",
+                "b::run > a::Cart::total",
+                "b::run > external::add",
+            ]
+        );
+    }
+
+    #[test]
+    fn methods_are_found_through_this_and_through_their_class() {
+        let calls = calls_between(
+            "typescript",
+            &[
+                (
+                    "a.ts",
+                    "export class A { run() { this.go(); } go() {} static make() {} }\n",
+                ),
+                (
+                    "b.ts",
+                    "import { A as First } from './a';\n\
+                     class B { run() { this.go(); First.make(); B.make(); } go() {} static make() {} }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            calls,
+            [
+                "a::A::run > a::A::go",
+                "b::B::run > a::A::make",
+                "b::B::run > b::B::go",
+                "b::B::run > b::B::make",
+            ]
+        );
+    }
+
+    #[test]
+    fn exports_are_followed_to_where_the_function_is() {
+        let calls = calls_between(
+            "typescript",
+            &[
+                (
+                    "lib/one.ts",
+                    "function first() {}\nexport { first as one };\n",
+                ),
+                (
+                    "lib/two.ts",
+                    "export default function second() {}\nexport function same() {}\n",
+                ),
+                (
+                    "lib/three.ts",
+                    "const third = () => 3;\nexport default third;\n",
+                ),
+                (
+                    "lib/index.ts",
+                    "import three from './three';\n\
+                     export { one } from './one';\n\
+                     export * from './two';\n\
+                     export { default as two } from './two';\n\
+                     export { three };\n\
+                     export * from './index';\n",
+                ),
+                ("other.ts", "export function same() {}\n"),
+                (
+                    "main.ts",
+                    "import { one, two, three, same, gone } from './lib';\n\
+                     import other from './lib/two.js';\n\
+                     function run() { one(); two(); three(); same(); gone(); }\n\
+                     function direct() { other(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            calls,
+            [
+                "main::direct > lib/two::second",
+                "main::run > external::gone",
+                "main::run > lib/one::first",
+                "main::run > lib/three::third",
+                "main::run > lib/two::same",
+                "main::run > lib/two::second",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_may_be_another_name_for_a_file_so_its_calls_are_guessed() {
+        let calls = calls_between(
+            "typescript",
+            &[
+                (
+                    "src/api.ts",
+                    "export function get() {}\nexport function readFile() {}\n",
+                ),
+                (
+                    "src/main.ts",
+                    "import { get } from '@/api';\nimport * as api from '@/api';\n\
+                     import { useState } from 'react';\nimport { readFile } from 'node:fs';\n\
+                     function run() { get(); useState(); readFile(); }\n\
+                     function all() { api.get(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            calls,
+            [
+                "src/main::all > src/api::get",
+                "src/main::run > external::readFile",
+                "src/main::run > external::useState",
+                "src/main::run > src/api::get",
+            ]
+        );
+    }
+
+    #[test]
+    fn scripts_without_imports_share_their_names() {
+        let calls = calls_between(
+            "javascript",
+            &[
+                (
+                    "a.js",
+                    "function helper() {}\nmodule.exports = { helper };\n",
+                ),
+                (
+                    "b.js",
+                    "const a = require('./a');\nfunction run() { helper(); a.helper(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(calls, ["b::run > a::helper"]);
+    }
+
+    #[test]
+    fn functions_in_objects_are_called_on_objects() {
+        let calls = calls_between(
+            "javascript",
+            &[
+                (
+                    "a.js",
+                    "export const api = { load() {} };\napi.save = function save() {};\n",
+                ),
+                (
+                    "b.js",
+                    "import { api } from './a.js';\nfunction run() { api.load(); api.save(); }\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(calls, ["b::run > a::load", "b::run > a::save"]);
+    }
+
+    #[test]
+    fn imports_reach_files_that_did_not_change() {
+        let symbol = |module: &str, name: &str| SeededSymbol {
+            fqsn: format!("typescript:{module}::{name}"),
+            name: name.to_string(),
+            module: module.to_string(),
+        };
+        let calls = calls_between(
+            "typescript",
+            &[(
+                "src/main.ts",
+                "import { get } from './api';\nimport { put } from './lib';\n\
+                 function run() { get(); put(); }\n",
+            )],
+            &[
+                symbol("src/api", "get"),
+                symbol("server/places", "get"),
+                symbol("src/lib/index", "put"),
+                symbol("server/places", "put"),
+            ],
+        );
+        assert_eq!(
+            calls,
+            [
+                "src/main::run > src/api::get",
+                "src/main::run > src/lib/index::put",
+            ]
+        );
+    }
+
+    #[test]
+    fn other_languages_still_go_by_name() {
+        let calls = calls_between(
+            "python",
+            &[
+                ("a.py", "def add():\n    pass\n"),
+                (
+                    "b.py",
+                    "from a import add\ndef run(x):\n    add()\n    x.add()\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(calls, ["b::run > a::add"]);
     }
 }
